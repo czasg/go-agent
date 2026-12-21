@@ -4,32 +4,42 @@ import (
 	"time"
 )
 
-func (a *Agent) Messages() []*Message {
-	a.histMu.RLock()
-	defer a.histMu.RUnlock()
-	return append([]*Message(nil), a.messages...)
-}
-
-func (a *Agent) Len() int {
-	a.histMu.RLock()
-	defer a.histMu.RUnlock()
-	return len(a.messages)
-}
-
-func (a *Agent) Last() *Message {
-	a.histMu.RLock()
-	defer a.histMu.RUnlock()
-	if len(a.messages) == 0 {
+// Messages 返回历史切片副本；元素只读，修改走 Update/Set/Edit。
+func (c *Context) Messages() []*Message {
+	if c == nil {
 		return nil
 	}
-	return a.messages[len(a.messages)-1]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]*Message(nil), c.messages...)
 }
 
-func (a *Agent) Find(fn func(*Message) bool) *Message {
-	if fn == nil {
+func (c *Context) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.messages)
+}
+
+func (c *Context) Last() *Message {
+	if c == nil {
 		return nil
 	}
-	for _, m := range a.Messages() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.messages) == 0 {
+		return nil
+	}
+	return c.messages[len(c.messages)-1]
+}
+
+func (c *Context) Find(fn func(*Message) bool) *Message {
+	if c == nil || fn == nil {
+		return nil
+	}
+	for _, m := range c.Messages() {
 		if fn(m) {
 			return m
 		}
@@ -37,11 +47,11 @@ func (a *Agent) Find(fn func(*Message) bool) *Message {
 	return nil
 }
 
-func (a *Agent) FindLast(fn func(*Message) bool) *Message {
-	if fn == nil {
+func (c *Context) FindLast(fn func(*Message) bool) *Message {
+	if c == nil || fn == nil {
 		return nil
 	}
-	msgs := a.Messages()
+	msgs := c.Messages()
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if fn(msgs[i]) {
 			return msgs[i]
@@ -50,10 +60,13 @@ func (a *Agent) FindLast(fn func(*Message) bool) *Message {
 	return nil
 }
 
-func (a *Agent) IndexOf(id string) int {
-	a.histMu.RLock()
-	defer a.histMu.RUnlock()
-	for i, m := range a.messages {
+func (c *Context) IndexOf(id string) int {
+	if c == nil {
+		return -1
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, m := range c.messages {
 		if m.ID == id {
 			return i
 		}
@@ -61,262 +74,232 @@ func (a *Agent) IndexOf(id string) int {
 	return -1
 }
 
-func (a *Agent) Usage() Usage {
-	a.usageMu.Lock()
-	defer a.usageMu.Unlock()
-	return a.usage
-}
-
-func (a *Agent) System() string {
-	a.histMu.RLock()
-	defer a.histMu.RUnlock()
-	return a.system
-}
-
-func (a *Agent) SetSystem(s string) {
-	a.histMu.Lock()
-	a.system = s
-	a.histMu.Unlock()
-}
-
-func (a *Agent) Clear(keepSystem bool) {
-	a.histMu.Lock()
-	a.messages = nil
-	if !keepSystem {
-		a.system = ""
-	}
-	a.histMu.Unlock()
-	a.emitEvent(nil, Event{Type: EvMessage, Data: MessageEvent{Op: OpReset, Messages: nil}})
-}
-
-func (a *Agent) Append(msgs ...*Message) {
-	a.appendFrom(nil, msgs...)
-}
-
-func (a *Agent) appendFrom(c *Context, msgs ...*Message) {
-	if len(msgs) == 0 {
-		return
-	}
-	type added struct {
-		idx int
-		m   *Message
-	}
-	var list []added
-	a.histMu.Lock()
-	for _, m := range msgs {
-		if m == nil {
-			continue
-		}
-		if m.ID == "" {
-			m.ID = newID("msg")
-		}
-		if m.CreatedAt.IsZero() {
-			m.CreatedAt = time.Now()
-		}
-		a.messages = append(a.messages, m)
-		list = append(list, added{idx: len(a.messages) - 1, m: m})
-	}
-	a.histMu.Unlock()
-	for _, it := range list {
-		a.emitEvent(c, Event{Type: EvMessage, Data: MessageEvent{Op: OpAdd, Index: it.idx, Message: it.m}})
-	}
-}
-
-func (a *Agent) Insert(i int, m *Message) {
-	a.insertFrom(nil, i, m)
-}
-
-func (a *Agent) insertFrom(c *Context, i int, m *Message) {
+// admit 给缺 ID / 缺时间的消息补上，已带的原样保留。
+func (c *Context) admit(m *Message) *Message {
 	if m == nil {
-		return
-	}
-	a.histMu.Lock()
-	if i < 0 {
-		i = 0
-	}
-	if i > len(a.messages) {
-		i = len(a.messages)
+		return nil
 	}
 	if m.ID == "" {
-		m.ID = newID("msg")
+		m.ID = newID()
 	}
 	if m.CreatedAt.IsZero() {
 		m.CreatedAt = time.Now()
 	}
-	a.messages = append(a.messages, nil)
-	copy(a.messages[i+1:], a.messages[i:])
-	a.messages[i] = m
-	a.histMu.Unlock()
-	a.emitEvent(c, Event{Type: EvMessage, Data: MessageEvent{Op: OpAdd, Index: i, Message: m}})
+	return m
 }
 
-func (a *Agent) InsertBefore(id string, m *Message) bool {
-	i := a.IndexOf(id)
+// Append 追加消息。
+func (c *Context) Append(msgs ...*Message) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	for _, m := range msgs {
+		if m = c.admit(m); m != nil {
+			c.messages = append(c.messages, m)
+		}
+	}
+	c.mu.Unlock()
+}
+
+// Insert 在下标 i 插入一条。
+func (c *Context) Insert(i int, m *Message) {
+	if c == nil || m == nil {
+		return
+	}
+	c.mu.Lock()
+	if i < 0 {
+		i = 0
+	}
+	if i > len(c.messages) {
+		i = len(c.messages)
+	}
+	c.messages = append(c.messages, nil)
+	copy(c.messages[i+1:], c.messages[i:])
+	c.messages[i] = c.admit(m)
+	c.mu.Unlock()
+}
+
+func (c *Context) InsertBefore(id string, m *Message) bool {
+	i := c.IndexOf(id)
 	if i < 0 {
 		return false
 	}
-	a.insertFrom(nil, i, m)
+	c.Insert(i, m)
 	return true
 }
 
-func (a *Agent) Set(i int, m *Message) bool {
-	return a.setFrom(nil, i, m)
-}
-
-func (a *Agent) setFrom(c *Context, i int, m *Message) bool {
-	if m == nil {
+func (c *Context) Set(i int, m *Message) bool {
+	if c == nil || m == nil {
 		return false
 	}
-	a.histMu.Lock()
-	if i < 0 || i >= len(a.messages) {
-		a.histMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if i < 0 || i >= len(c.messages) {
 		return false
 	}
 	if m.ID == "" {
-		m.ID = newID("msg")
+		m.ID = newID()
 	}
-	a.messages[i] = m
-	a.histMu.Unlock()
-	a.emitEvent(c, Event{Type: EvMessage, Data: MessageEvent{Op: OpReplace, Index: i, Message: m}})
+	c.messages[i] = m
 	return true
 }
 
-func (a *Agent) Update(id string, fn func(*Message)) bool {
-	return a.updateFrom(nil, id, fn)
-}
-
-func (a *Agent) updateFrom(c *Context, id string, fn func(*Message)) bool {
-	if fn == nil {
+// Update 在副本上改一条消息再替换指针，ID 不变。
+func (c *Context) Update(id string, fn func(*Message)) bool {
+	if c == nil || fn == nil {
 		return false
 	}
-	a.histMu.RLock()
+	c.mu.Lock()
 	idx := -1
-	for i, cur := range a.messages {
+	for i, cur := range c.messages {
 		if cur.ID == id {
 			idx = i
 			break
 		}
 	}
-	var target *Message
-	if idx >= 0 {
-		target = a.messages[idx].Clone()
-	}
-	a.histMu.RUnlock()
 	if idx < 0 {
+		c.mu.Unlock()
 		return false
 	}
+	target := c.messages[idx].Clone()
+	c.mu.Unlock()
 
 	fn(target)
 
-	a.histMu.Lock()
-	at := -1
-	for i, cur := range a.messages {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, cur := range c.messages {
 		if cur.ID == id {
-			at = i
-			break
+			c.messages[i] = target
+			return true
 		}
 	}
-	if at >= 0 {
-		a.messages[at] = target
-	}
-	a.histMu.Unlock()
-	if at < 0 {
+	return false
+}
+
+// Remove 按下标删一条，下标越界返回 false。
+func (c *Context) Remove(i int) bool {
+	if c == nil {
 		return false
 	}
-	a.emitEvent(c, Event{Type: EvMessage, Data: MessageEvent{Op: OpReplace, Index: at, Message: target}})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if i < 0 || i >= len(c.messages) {
+		return false
+	}
+	c.messages = append(c.messages[:i], c.messages[i+1:]...)
 	return true
 }
 
-func (a *Agent) Remove(i int) bool {
-	return a.removeFrom(nil, i)
-}
-
-func (a *Agent) removeFrom(c *Context, i int) bool {
-	a.histMu.Lock()
-	if i < 0 || i >= len(a.messages) {
-		a.histMu.Unlock()
-		return false
-	}
-	m := a.messages[i]
-	a.messages = append(a.messages[:i], a.messages[i+1:]...)
-	a.histMu.Unlock()
-	a.emitEvent(c, Event{Type: EvMessage, Data: MessageEvent{Op: OpRemove, Index: i, Message: m}})
-	return true
-}
-
-func (a *Agent) RemoveWhere(fn func(*Message) bool) int {
-	return a.removeWhereFrom(nil, fn)
-}
-
-func (a *Agent) removeWhereFrom(c *Context, fn func(*Message) bool) int {
-	if fn == nil {
+// RemoveWhere 删掉所有命中的消息，返回条数。
+func (c *Context) RemoveWhere(fn func(*Message) bool) int {
+	if c == nil || fn == nil {
 		return 0
 	}
-	cur := a.Messages()
-
-	var removed []*Message
-	idx := map[*Message]int{}
 	drop := map[*Message]struct{}{}
-	for i, m := range cur {
+	for _, m := range c.Messages() {
 		if fn(m) {
-			removed = append(removed, m)
-			idx[m] = i
 			drop[m] = struct{}{}
 		}
 	}
-	if len(removed) == 0 {
+	if len(drop) == 0 {
 		return 0
 	}
-
-	a.histMu.Lock()
-	kept := make([]*Message, 0, len(a.messages))
-	for _, m := range a.messages {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept := make([]*Message, 0, len(c.messages))
+	removed := 0
+	for _, m := range c.messages {
 		if _, ok := drop[m]; ok {
+			removed++
 			continue
 		}
 		kept = append(kept, m)
 	}
-	a.messages = kept
-	a.histMu.Unlock()
-
-	for _, m := range removed {
-		a.emitEvent(c, Event{Type: EvMessage, Data: MessageEvent{Op: OpRemove, Index: idx[m], Message: m}})
-	}
-	return len(removed)
+	c.messages = kept
+	return removed
 }
 
-func (a *Agent) Edit(fn func([]*Message) []*Message) {
-	a.editFrom(nil, fn)
-}
-
-func (a *Agent) editFrom(c *Context, fn func([]*Message) []*Message) {
-	if fn == nil {
+// Edit 整块替换历史。fn 里不要回调 Context 的方法。
+func (c *Context) Edit(fn func([]*Message) []*Message) {
+	if c == nil || fn == nil {
 		return
 	}
-	next := fn(a.Messages())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	next := fn(append([]*Message(nil), c.messages...))
 
 	clean := make([]*Message, 0, len(next))
 	for _, m := range next {
-		if m != nil {
+		if m = c.admit(m); m != nil {
 			clean = append(clean, m)
 		}
 	}
+	c.messages = clean
+}
 
-	a.histMu.Lock()
-	a.messages = clean
-	snapshot := append([]*Message(nil), clean...)
-	a.histMu.Unlock()
-	a.emitEvent(c, Event{Type: EvMessage, Data: MessageEvent{Op: OpReset, Messages: snapshot}})
+// Instruction 初始值来自模板，会话内可独立修改。
+func (c *Context) Instruction() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.instruction
+}
+
+func (c *Context) SetInstruction(s string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.instruction = s
+	c.mu.Unlock()
+}
+
+// Clear 清空历史；keepInstruction 为 false 时连 instruction 一起清。
+func (c *Context) Clear(keepInstruction bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.messages = nil
+	c.runAdded = nil
+	c.turnAdded = nil
+	if !keepInstruction {
+		c.instruction = ""
+	}
+	c.mu.Unlock()
+}
+
+func (c *Context) Rounds() []Round {
+	return Rounds(c.Messages())
+}
+
+func (c *Context) ContextTokens() int { return Tokens(c.Messages()) }
+
+// appendSeed 补齐 ID/时间后存入模板种子历史。
+func (a *Agent) appendSeed(msgs []*Message) {
+	for _, m := range msgs {
+		if m == nil {
+			continue
+		}
+		if m.ID == "" {
+			m.ID = newID()
+		}
+		if m.CreatedAt.IsZero() {
+			m.CreatedAt = time.Now()
+		}
+		a.seed = append(a.seed, m)
+	}
 }
 
 type Round struct {
 	Start    int
 	End      int
 	Messages []*Message
-}
-
-func (a *Agent) Rounds() []Round {
-	return Rounds(a.Messages())
 }
 
 func Rounds(msgs []*Message) []Round {
@@ -338,45 +321,3 @@ func Rounds(msgs []*Message) []Round {
 }
 
 func (r Round) Tokens() int { return Tokens(r.Messages) }
-
-func (a *Agent) ContextTokens() int { return Tokens(a.Messages()) }
-
-func (c *Context) ContextTokens() int { return c.Agent.ContextTokens() }
-
-func (c *Context) Messages() []*Message { return c.Agent.Messages() }
-
-func (c *Context) Len() int { return c.Agent.Len() }
-
-func (c *Context) Last() *Message { return c.Agent.Last() }
-
-func (c *Context) Find(fn func(*Message) bool) *Message { return c.Agent.Find(fn) }
-
-func (c *Context) FindLast(fn func(*Message) bool) *Message { return c.Agent.FindLast(fn) }
-
-func (c *Context) Append(msgs ...*Message) { c.Agent.appendFrom(c, msgs...) }
-
-func (c *Context) Insert(i int, m *Message) { c.Agent.insertFrom(c, i, m) }
-
-func (c *Context) InsertBefore(id string, m *Message) bool {
-	return c.Agent.InsertBefore(id, m)
-}
-
-func (c *Context) Set(i int, m *Message) bool { return c.Agent.setFrom(c, i, m) }
-
-func (c *Context) Update(id string, fn func(*Message)) bool { return c.Agent.updateFrom(c, id, fn) }
-
-func (c *Context) Remove(i int) bool { return c.Agent.removeFrom(c, i) }
-
-func (c *Context) RemoveWhere(fn func(*Message) bool) int { return c.Agent.removeWhereFrom(c, fn) }
-
-func (c *Context) Edit(fn func([]*Message) []*Message) { c.Agent.editFrom(c, fn) }
-
-func (c *Context) SetSystem(s string) { c.Agent.SetSystem(s) }
-
-func (c *Context) Clear(keepSystem bool) { c.Agent.Clear(keepSystem) }
-
-func (c *Context) Usage() Usage {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.usage
-}

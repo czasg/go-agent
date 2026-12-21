@@ -1,10 +1,12 @@
 package filesystem
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,8 +18,14 @@ import (
 	ga "github.com/czasg/go-agent"
 )
 
-const readDefaultLines = 2000
-const readMaxChars = 200_000
+const (
+	readDefaultLines = 2000
+	readMaxChars     = 200_000
+	readBufSize      = 64 * 1024
+	// readScanMax 之内的文件会顺带数一遍总行数，超出的只报到「后面还有内容」，
+	// 免得为了一个页脚把整个大文件扫一遍。
+	readScanMax = 8 << 20
+)
 
 type readArgs struct {
 	Path   string `json:"path" desc:"文件路径" required:"true"`
@@ -27,7 +35,7 @@ type readArgs struct {
 
 func readTool(f *FS) *ga.Tool {
 	return ga.NewTool("read_file",
-		"按行读取文件内容（默认第 1 行起 2000 行，可指定 offset/limit 翻页；单次最多返回 200000 字符，超出截断）",
+		"按行读取文件内容（默认第 1 行起 2000 行，可指 offset/limit 翻页；单次最多返回 200000 字符，超出截断）",
 		func(c *ga.Context, in readArgs) *ga.ToolResult {
 			if in.Path == "" {
 				return ga.Result("path 不能为空").AsErr()
@@ -38,41 +46,154 @@ func readTool(f *FS) *ga.Tool {
 			if in.Limit <= 0 {
 				in.Limit = readDefaultLines
 			}
-			data, err := os.ReadFile(f.resolve(in.Path))
+
+			file, err := os.Open(f.resolve(in.Path))
 			if err != nil {
 				return ga.Err(err)
 			}
-			lines := splitLines(string(data))
-			if len(lines) == 0 {
-				return ga.Result("")
+			defer file.Close()
+
+			wantTotal := true
+			if info, err := file.Stat(); err == nil && info.Size() > readScanMax {
+				wantTotal = false
 			}
-			if in.Offset > len(lines) {
-				return ga.Result(fmt.Sprintf("offset %d 超出文件总行数 %d", in.Offset, len(lines)))
+
+			page, err := readRange(bufio.NewReaderSize(file, readBufSize), in.Offset, in.Limit, wantTotal)
+			if err != nil {
+				return ga.Err(err)
 			}
-			end := min(in.Offset-1+in.Limit, len(lines))
-			out := strings.Join(lines[in.Offset-1:end], "\n")
-			if runes := utf8.RuneCountInString(out); runes > readMaxChars {
-				return ga.Result(string([]rune(out)[:readMaxChars]) +
-					fmt.Sprintf("\n[本次内容共 %d 字符，超出单次 %d 字符上限已截断；如需其余部分请分批读取]", runes, readMaxChars))
-			}
-			if end < len(lines) {
-				out += fmt.Sprintf("\n[已读第 %d-%d 行，共 %d 行；继续读取请设 offset=%d]",
-					in.Offset, end, len(lines), end+1)
-			}
-			return ga.Result(out)
+			return ga.Result(page.render(in.Offset))
 		})
 }
 
-func splitLines(s string) []string {
-	s = strings.TrimSuffix(s, "\n")
-	if s == "" {
-		return nil
+// readPage 是一次读取的结果。total 为 -1 表示没把文件读完、总行数未知。
+type readPage struct {
+	text      string
+	start     int
+	end       int
+	total     int
+	more      bool
+	truncated bool
+}
+
+func (p *readPage) render(offset int) string {
+	if p.total == 0 {
+		return ""
 	}
-	lines := strings.Split(s, "\n")
-	for i, l := range lines {
-		lines[i] = strings.TrimSuffix(l, "\r")
+	if p.start == 0 {
+		if p.total >= 0 {
+			return fmt.Sprintf("offset %d 超出文件总行数 %d", offset, p.total)
+		}
+		return fmt.Sprintf("offset %d 超出文件内容（文件较大，未统计总行数）", offset)
 	}
-	return lines
+	out := p.text
+	if p.truncated {
+		return out + fmt.Sprintf("\n[本次已读 %d 字符，超出单次 %d 字符上限已截断；继续读取请设 offset=%d]",
+			utf8.RuneCountInString(out), readMaxChars, p.end+1)
+	}
+	switch {
+	case p.more && p.total < 0:
+		out += fmt.Sprintf("\n[已读第 %d-%d 行，后面还有内容；继续读取请设 offset=%d]", p.start, p.end, p.end+1)
+	case p.more:
+		out += fmt.Sprintf("\n[已读第 %d-%d 行，共 %d 行；继续读取请设 offset=%d]", p.start, p.end, p.total, p.end+1)
+	}
+	return out
+}
+
+// readRange 流式扫过文件，只保留 [offset, offset+limit) 这段。内存占用与 limit 和字符预算
+// 挂钩，与文件大小无关：跳过的行只消费不拼接，超长单行也会在预算处停下。
+func readRange(r *bufio.Reader, offset, limit int, wantTotal bool) (*readPage, error) {
+	p := &readPage{total: -1}
+	var out strings.Builder
+	var cur []byte
+	lineNo := 0
+	lineOpen := false
+	keeping := false
+	used, curRunes := 0, 0
+
+	flush := func() {
+		// ReadLine 已经把行尾的 \r\n 去掉；只剩文件末尾孤立的 \r 要自己清。
+		if n := len(cur); n > 0 && cur[n-1] == '\r' {
+			cur = cur[:n-1]
+		}
+		if p.start == 0 {
+			p.start = lineNo
+		}
+		p.end = lineNo
+		if out.Len() > 0 {
+			out.WriteByte('\n')
+		}
+		out.Write(cur)
+		used += curRunes
+		cur = cur[:0]
+		curRunes = 0
+	}
+
+	for {
+		frag, isPrefix, err := r.ReadLine()
+		if err == io.EOF {
+			p.total = lineNo
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !lineOpen {
+			lineNo++
+			lineOpen = true
+			cur = cur[:0]
+			curRunes = 0
+			keeping = lineNo >= offset && lineNo < offset+limit
+			// 已经越过窗口，且不需要总行数：剩下的不必再扫。窗口之前的行不能停，
+			// 否则 offset > 1 时会一行都不读就直接报越界。
+			if !keeping && !wantTotal && lineNo-offset >= limit {
+				p.more = true
+				break
+			}
+		}
+		if keeping {
+			cur = append(cur, frag...)
+			curRunes += utf8.RuneCount(frag)
+			if used+curRunes >= readMaxChars {
+				if left := readMaxChars - used; left > 0 {
+					cur = cutRunes(cur, left)
+					curRunes = left
+					flush()
+				}
+				p.truncated = true
+				p.more = true
+				break
+			}
+		}
+		if isPrefix {
+			continue
+		}
+		lineOpen = false
+		if keeping {
+			flush()
+		}
+	}
+
+	p.text = out.String()
+	if p.total >= 0 {
+		p.more = p.total > p.end
+	}
+	return p, nil
+}
+
+func cutRunes(b []byte, n int) []byte {
+	if n <= 0 {
+		return b[:0]
+	}
+	count := 0
+	for i := 0; i < len(b); count++ {
+		if count == n {
+			return b[:i]
+		}
+		_, size := utf8.DecodeRune(b[i:])
+		i += size
+	}
+	return b
 }
 
 type writeArgs struct {
@@ -197,7 +318,7 @@ func terminalTool(f *FS) *ga.Tool {
 				d = time.Duration(in.Timeout) * time.Second
 			}
 			d = min(max(d, time.Second), 3600*time.Second)
-			ctx, cancel := context.WithTimeout(c, d)
+			ctx, cancel := context.WithTimeout(c.RunContext(), d)
 			defer cancel()
 
 			cmd := terminalCmd(ctx, in.Command, f.workspace)

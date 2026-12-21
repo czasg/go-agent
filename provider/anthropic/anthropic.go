@@ -15,13 +15,14 @@ import (
 )
 
 type Config struct {
-	APIKey       string
-	BaseURL      string
-	Model        string
-	MaxTokens    int
-	HTTPClient   *http.Client
-	Headers      map[string]string
-	AnthropicVer string
+	APIKey        string
+	BaseURL       string
+	Model         string
+	MaxTokens     int
+	HTTPClient    *http.Client
+	Headers       map[string]string
+	AnthropicVer  string
+	ContextWindow int
 }
 
 type Client struct {
@@ -41,7 +42,7 @@ func New(cfg Config) *Client {
 	if cfg.AnthropicVer == "" {
 		cfg.AnthropicVer = "2023-06-01"
 	}
-	if cfg.MaxTokens == 0 {
+	if cfg.MaxTokens <= 0 {
 		cfg.MaxTokens = 4096
 	}
 	if cfg.Headers == nil {
@@ -64,7 +65,10 @@ func (c *Client) Name() string {
 	return c.cfg.Model
 }
 
-func (c *Client) Generate(ctx context.Context, req *ga.ModelRequest) (*ga.ModelResponse, error) {
+func (c *Client) ContextWindow() int { return c.cfg.ContextWindow }
+
+func (c *Client) Generate(s *ga.Context, req *ga.ModelRequest) (*ga.ModelResponse, error) {
+	ctx := s.RunContext()
 	body, err := json.Marshal(c.payload(req, false))
 	if err != nil {
 		return nil, err
@@ -83,7 +87,7 @@ func (c *Client) Generate(ctx context.Context, req *ga.ModelRequest) (*ga.ModelR
 		return nil, err
 	}
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("anthropic: status %d: %s", resp.StatusCode, truncate(string(data), 600))
+		return nil, &ga.APIError{Provider: "anthropic", Status: resp.StatusCode, Message: truncate(string(data), 600)}
 	}
 	var out messageResponse
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -103,7 +107,8 @@ func newScanner(r io.Reader) *bufio.Scanner {
 	return sc
 }
 
-func (c *Client) Stream(ctx context.Context, req *ga.ModelRequest) (ga.ModelStream, error) {
+func (c *Client) Stream(s *ga.Context, req *ga.ModelRequest) (ga.ModelStream, error) {
+	ctx := s.RunContext()
 	body, err := json.Marshal(c.payload(req, true))
 	if err != nil {
 		return nil, err
@@ -120,7 +125,7 @@ func (c *Client) Stream(ctx context.Context, req *ga.ModelRequest) (ga.ModelStre
 	if resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		data, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("anthropic: status %d: %s", resp.StatusCode, truncate(string(data), 600))
+		return nil, &ga.APIError{Provider: "anthropic", Status: resp.StatusCode, Message: truncate(string(data), 600)}
 	}
 	return &sseStream{body: resp.Body, sc: newScanner(resp.Body)}, nil
 }
@@ -147,8 +152,8 @@ func (c *Client) payload(req *ga.ModelRequest, stream bool) map[string]any {
 		"model":      c.cfg.Model,
 		"max_tokens": c.cfg.MaxTokens,
 	}
-	if req.System != "" {
-		p["system"] = req.System
+	if req.SystemPrompt != "" {
+		p["system"] = req.SystemPrompt
 	}
 
 	msgs := make([]any, 0, len(req.Messages))
@@ -178,13 +183,13 @@ func (c *Client) payload(req *ga.ModelRequest, stream bool) map[string]any {
 
 	for k, v := range req.Params {
 		switch k {
-		case "temperature", "top_p", "top_k", "stop_sequences":
-			p[k] = v
-		case "max_tokens":
-			p["max_tokens"] = v
+		case "stream", "messages", "tools", "model", "system":
+			continue
 		case "stop":
-			p["stop_sequences"] = v
+			k = "stop_sequences"
 		}
+		// 这里刻意不排除 max_tokens：单次请求要更长输出时用它覆盖 Config 的默认值。
+		p[k] = v
 	}
 	for k, v := range req.Extra {
 		p[k] = v
@@ -198,6 +203,9 @@ func (c *Client) payload(req *ga.ModelRequest, stream bool) map[string]any {
 type contentBlock struct {
 	Type      string          `json:"type"`
 	Text      string          `json:"text,omitempty"`
+	Thinking  string          `json:"thinking,omitempty"`
+	Signature string          `json:"signature,omitempty"`
+	Data      string          `json:"data,omitempty"`
 	ID        string          `json:"id,omitempty"`
 	Name      string          `json:"name,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"`
@@ -220,7 +228,7 @@ func toAnthropicMessages(m *ga.Message) []any {
 		block := map[string]any{
 			"type":        "tool_result",
 			"tool_use_id": m.ToolCallID,
-			"content":     m.Content,
+			"content":     toolResultContent(m),
 		}
 		if v, ok := m.Meta["is_error"]; ok && v == true {
 			block["is_error"] = true
@@ -228,11 +236,19 @@ func toAnthropicMessages(m *ga.Message) []any {
 		return []any{map[string]any{"role": "user", "content": []any{block}}}
 	case ga.RoleAssistant:
 		var blocks []any
+		for _, r := range m.Reasoning {
+			switch {
+			case r.Type == "redacted_thinking" && r.Data != "":
+				blocks = append(blocks, map[string]any{"type": "redacted_thinking", "data": r.Data})
+			case r.Signature != "":
+				blocks = append(blocks, map[string]any{"type": "thinking", "thinking": r.Text, "signature": r.Signature})
+			}
+		}
 		if m.Content != "" {
 			blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
 		}
 		for _, p := range m.MultiContent {
-			if p.Type == "text" && p.Text != "" {
+			if p.Type == ga.PartText && p.Text != "" {
 				blocks = append(blocks, map[string]any{"type": "text", "text": p.Text})
 			}
 		}
@@ -262,12 +278,12 @@ func toAnthropicMessages(m *ga.Message) []any {
 		}
 		for _, p := range m.MultiContent {
 			switch p.Type {
-			case "image":
+			case ga.PartImage:
 				blocks = append(blocks, map[string]any{
 					"type":   "image",
-					"source": map[string]any{"type": "url", "url": p.URL},
+					"source": imageSourceMap(p),
 				})
-			case "text":
+			case ga.PartText:
 				blocks = append(blocks, map[string]any{"type": "text", "text": p.Text})
 			}
 		}
@@ -275,24 +291,64 @@ func toAnthropicMessages(m *ga.Message) []any {
 	}
 }
 
+func toolResultContent(m *ga.Message) any {
+	if len(m.MultiContent) == 0 {
+		return m.Content
+	}
+	blocks := make([]any, 0, len(m.MultiContent)+1)
+	if m.Content != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
+	}
+	for _, p := range m.MultiContent {
+		switch p.Type {
+		case ga.PartImage:
+			blocks = append(blocks, map[string]any{"type": "image", "source": imageSourceMap(p)})
+		case ga.PartText:
+			blocks = append(blocks, map[string]any{"type": "text", "text": p.Text})
+		}
+	}
+	return blocks
+}
+
+func imageSourceMap(p ga.Part) map[string]any {
+	if p.Data == "" {
+		return map[string]any{"type": "url", "url": p.URL}
+	}
+	mime := p.MimeType
+	if mime == "" {
+		mime = "image/png"
+	}
+	return map[string]any{"type": "base64", "media_type": mime, "data": p.Data}
+}
+
 func mergeMessageRuns(msgs []any) []any {
 	out := make([]any, 0, len(msgs))
 	for _, raw := range msgs {
 		cur := raw.(map[string]any)
+		cur["content"] = contentBlocks(cur["content"])
 		if len(out) > 0 {
 			last := out[len(out)-1].(map[string]any)
 			if last["role"] == cur["role"] && cur["role"] == "user" {
-				lastBlocks, ok1 := last["content"].([]any)
-				curBlocks, ok2 := cur["content"].([]any)
-				if ok1 && ok2 {
-					last["content"] = append(lastBlocks, curBlocks...)
-					continue
-				}
+				last["content"] = append(last["content"].([]any), cur["content"].([]any)...)
+				continue
 			}
 		}
 		out = append(out, cur)
 	}
 	return out
+}
+
+func contentBlocks(v any) []any {
+	switch x := v.(type) {
+	case []any:
+		return x
+	case string:
+		if x == "" {
+			x = " "
+		}
+		return []any{map[string]any{"type": "text", "text": x}}
+	}
+	return nil
 }
 
 type usageJSON struct {
@@ -331,10 +387,13 @@ type messageResponse struct {
 func (r messageResponse) toGA() (*ga.ModelResponse, error) {
 	msg := &ga.Message{Role: ga.RoleAssistant}
 	var text strings.Builder
+	var thinking strings.Builder
 	for _, b := range r.Content {
 		switch b.Type {
 		case "text":
 			text.WriteString(b.Text)
+		case "thinking":
+			thinking.WriteString(b.Thinking)
 		case "tool_use":
 			id := b.ID
 			if id == "" {
@@ -348,6 +407,7 @@ func (r messageResponse) toGA() (*ga.ModelResponse, error) {
 		}
 	}
 	msg.Content = text.String()
+	msg.ReasoningContent = thinking.String()
 	usage := r.Usage.toGA()
 	u := usage
 	msg.Usage = &u
@@ -359,21 +419,14 @@ func (r messageResponse) toGA() (*ga.ModelResponse, error) {
 }
 
 type sseStream struct {
-	body      io.ReadCloser
-	sc        *bufio.Scanner
-	done      bool
-	calls     map[int]*ga.ToolCallDelta
-	callOrder []int
-	pending   []*ga.StreamChunk
-	usage     *ga.Usage
+	body  io.ReadCloser
+	sc    *bufio.Scanner
+	done  bool
+	calls map[int]*ga.ToolCallDelta
+	usage *ga.Usage
 }
 
 func (s *sseStream) Recv() (*ga.StreamChunk, error) {
-	if len(s.pending) > 0 {
-		out := s.pending[0]
-		s.pending = s.pending[1:]
-		return out, nil
-	}
 	if s.done {
 		return nil, io.EOF
 	}
@@ -395,6 +448,7 @@ func (s *sseStream) Recv() (*ga.StreamChunk, error) {
 				Text        string `json:"text"`
 				Thinking    string `json:"thinking"`
 				PartialJSON string `json:"partial_json"`
+				Signature   string `json:"signature"`
 				StopReason  string `json:"stop_reason"`
 			} `json:"delta"`
 			Message *struct {
@@ -423,13 +477,15 @@ func (s *sseStream) Recv() (*ga.StreamChunk, error) {
 			if err := json.Unmarshal(ev.Content, &block); err != nil {
 				continue
 			}
+			if block.Type == "redacted_thinking" && block.Data != "" {
+				return &ga.StreamChunk{ThinkingIndex: ev.Index, Redacted: block.Data}, nil
+			}
 			if block.Type == "tool_use" {
 				if s.calls == nil {
 					s.calls = map[int]*ga.ToolCallDelta{}
 				}
 				td := &ga.ToolCallDelta{Index: ev.Index, ID: block.ID, Name: block.Name}
 				s.calls[ev.Index] = td
-				s.callOrder = append(s.callOrder, ev.Index)
 				return &ga.StreamChunk{ToolCalls: []ga.ToolCallDelta{{Index: td.Index, ID: td.ID, Name: td.Name}}}, nil
 			}
 		case "content_block_delta":
@@ -437,7 +493,10 @@ func (s *sseStream) Recv() (*ga.StreamChunk, error) {
 				return &ga.StreamChunk{TextDelta: ev.Delta.Text}, nil
 			}
 			if ev.Delta.Thinking != "" {
-				return &ga.StreamChunk{ThinkingDelta: ev.Delta.Thinking}, nil
+				return &ga.StreamChunk{ThinkingDelta: ev.Delta.Thinking, ThinkingIndex: ev.Index}, nil
+			}
+			if ev.Delta.Signature != "" {
+				return &ga.StreamChunk{Signature: ev.Delta.Signature, ThinkingIndex: ev.Index}, nil
 			}
 			if ev.Delta.PartialJSON != "" {
 				idx := ev.Index
@@ -463,10 +522,11 @@ func (s *sseStream) Recv() (*ga.StreamChunk, error) {
 						u.CompletionTokens = s.usage.CompletionTokens
 					}
 				}
-				if u.TotalTokens == 0 {
-					u.TotalTokens = u.PromptTokens + u.CompletionTokens
-				}
+				u.TotalTokens = u.PromptTokens + u.CompletionTokens
+				s.usage = &u
 				chunk.Usage = &u
+			} else if s.usage != nil {
+				chunk.Usage = s.usage
 			}
 			return chunk, nil
 		case "message_stop":

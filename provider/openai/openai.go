@@ -2,8 +2,6 @@ package openai
 
 import (
 	"bufio"
-	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,12 +13,15 @@ import (
 )
 
 type Config struct {
-	APIKey     string
-	BaseURL    string
-	Model      string
-	HTTPClient *http.Client
-	Headers    map[string]string
-	OrgID      string
+	APIKey          string
+	BaseURL         string
+	Model           string
+	MaxTokens       int
+	HTTPClient      *http.Client
+	Headers         map[string]string
+	OrgID           string
+	ReplayReasoning *bool
+	ContextWindow   int
 }
 
 type Client struct {
@@ -29,10 +30,18 @@ type Client struct {
 }
 
 func New(cfg Config) *Client {
+	cfg, hc := normalize(cfg)
+	return &Client{cfg: cfg, hc: hc}
+}
+
+func normalize(cfg Config) (Config, *http.Client) {
 	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	cfg.Model = strings.TrimSpace(cfg.Model)
 	cfg.OrgID = strings.TrimSpace(cfg.OrgID)
+	if cfg.MaxTokens < 0 {
+		cfg.MaxTokens = 0
+	}
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = "https://api.openai.com/v1"
 	}
@@ -47,7 +56,7 @@ func New(cfg Config) *Client {
 	if hc == nil {
 		hc = &http.Client{}
 	}
-	return &Client{cfg: cfg, hc: hc}
+	return cfg, hc
 }
 
 func (c *Client) Name() string {
@@ -57,26 +66,24 @@ func (c *Client) Name() string {
 	return c.cfg.Model
 }
 
-func (c *Client) Generate(ctx context.Context, req *ga.ModelRequest) (*ga.ModelResponse, error) {
-	body, err := json.Marshal(c.payload(req, false))
+func (c *Client) ContextWindow() int { return c.cfg.ContextWindow }
+
+func (c *Client) Generate(s *ga.Context, req *ga.ModelRequest) (*ga.ModelResponse, error) {
+	p, err := c.payload(req, false)
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := c.newRequest(ctx, body)
+	body, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.hc.Do(httpReq)
+	httpReq, err := newRequest(s.RunContext(), c.cfg, "/chat/completions", body)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := postJSON(c.hc, httpReq)
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("openai: status %d: %s", resp.StatusCode, truncate(string(data), 600))
 	}
 	var out chatResponse
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -88,66 +95,55 @@ func (c *Client) Generate(ctx context.Context, req *ga.ModelRequest) (*ga.ModelR
 	return out.toGA()
 }
 
-const maxScanToken = 4 << 20
-
-func newScanner(r io.Reader) *bufio.Scanner {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64<<10), maxScanToken)
-	return sc
+func (c *Client) Stream(s *ga.Context, req *ga.ModelRequest) (ga.ModelStream, error) {
+	p, err := c.payload(req, true)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := newRequest(s.RunContext(), c.cfg, "/chat/completions", body)
+	if err != nil {
+		return nil, err
+	}
+	rc, sc, err := openStream(c.hc, httpReq)
+	if err != nil {
+		return nil, err
+	}
+	return &sseStream{body: rc, sc: sc}, nil
 }
 
-func (c *Client) Stream(ctx context.Context, req *ga.ModelRequest) (ga.ModelStream, error) {
-	body, err := json.Marshal(c.payload(req, true))
-	if err != nil {
-		return nil, err
-	}
-	httpReq, err := c.newRequest(ctx, body)
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Accept", "text/event-stream")
-	resp, err := c.hc.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		defer resp.Body.Close()
-		data, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("openai: status %d: %s", resp.StatusCode, truncate(string(data), 600))
-	}
-	return &sseStream{body: resp.Body, sc: newScanner(resp.Body)}, nil
-}
-
-func (c *Client) newRequest(ctx context.Context, body []byte) (*http.Request, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if c.cfg.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-	}
-	if c.cfg.OrgID != "" {
-		httpReq.Header.Set("OpenAI-Organization", c.cfg.OrgID)
-	}
-	for k, v := range c.cfg.Headers {
-		httpReq.Header.Set(k, v)
-	}
-	return httpReq, nil
-}
-
-func (c *Client) payload(req *ga.ModelRequest, stream bool) map[string]any {
+func (c *Client) payload(req *ga.ModelRequest, stream bool) (map[string]any, error) {
 	p := map[string]any{"model": c.cfg.Model}
+	if c.cfg.MaxTokens > 0 {
+		p["max_tokens"] = c.cfg.MaxTokens
+	}
 
 	msgs := make([]any, 0, len(req.Messages)+1)
-	if req.System != "" {
-		msgs = append(msgs, map[string]any{"role": "system", "content": req.System})
+	if req.SystemPrompt != "" {
+		msgs = append(msgs, map[string]any{"role": "system", "content": req.SystemPrompt})
 	}
-	for _, m := range req.Messages {
+	lastUser := -1
+	for i, m := range req.Messages {
+		if m != nil && m.Role == ga.RoleUser {
+			lastUser = i
+		}
+	}
+	replay := c.cfg.ReplayReasoning == nil || *c.cfg.ReplayReasoning
+	for i, m := range req.Messages {
 		if m == nil {
 			continue
 		}
-		msgs = append(msgs, messageJSON(m))
+		mj, err := messageJSON(m)
+		if err != nil {
+			return nil, err
+		}
+		if replay && replayReasoning(req.Messages, i, lastUser) {
+			mj["reasoning_content"] = m.ReasoningContent
+		}
+		msgs = append(msgs, mj)
 	}
 	p["messages"] = msgs
 
@@ -180,21 +176,33 @@ func (c *Client) payload(req *ga.ModelRequest, stream bool) map[string]any {
 		p["stream"] = true
 		p["stream_options"] = map[string]any{"include_usage": true}
 	}
-	return p
+	return p, nil
 }
 
-func messageJSON(m *ga.Message) map[string]any {
+func replayReasoning(msgs []*ga.Message, i, lastUser int) bool {
+	if i <= lastUser || msgs[i].Role != ga.RoleAssistant || msgs[i].ReasoningContent == "" {
+		return false
+	}
+	return i+1 < len(msgs) && msgs[i+1] != nil && msgs[i+1].Role == ga.RoleTool
+}
+
+func messageJSON(m *ga.Message) (map[string]any, error) {
 	out := map[string]any{"role": string(m.Role)}
 
 	if m.Role == ga.RoleTool {
-		out["content"] = m.Content
+		for _, p := range m.MultiContent {
+			if p.Type == ga.PartImage {
+				return nil, fmt.Errorf("openai: 工具 %q 的结果带图片，Chat Completions 的 tool 消息只接受文本；请改成文本结果，或改用 Responses API", m.Name)
+			}
+		}
+		out["content"] = m.Text()
 		if m.ToolCallID != "" {
 			out["tool_call_id"] = m.ToolCallID
 		}
 		if m.Name != "" {
 			out["name"] = m.Name
 		}
-		return out
+		return out, nil
 	}
 
 	if len(m.MultiContent) > 0 {
@@ -204,17 +212,21 @@ func messageJSON(m *ga.Message) map[string]any {
 		}
 		for _, p := range m.MultiContent {
 			switch p.Type {
-			case "image":
-				img := map[string]any{"url": p.URL}
+			case ga.PartImage:
+				img := map[string]any{"url": imageURL(p)}
 				if p.Detail != "" {
 					img["detail"] = p.Detail
 				}
 				parts = append(parts, map[string]any{"type": "image_url", "image_url": img})
-			case "text":
+			case ga.PartText:
 				parts = append(parts, map[string]any{"type": "text", "text": p.Text})
 			}
 		}
-		out["content"] = parts
+		if len(parts) == 0 {
+			out["content"] = " "
+		} else {
+			out["content"] = parts
+		}
 	} else {
 		out["content"] = m.Content
 	}
@@ -240,15 +252,28 @@ func messageJSON(m *ga.Message) map[string]any {
 	if m.Name != "" {
 		out["name"] = m.Name
 	}
-	return out
+	return out, nil
+}
+
+func imageURL(p ga.Part) string {
+	if p.Data == "" {
+		return p.URL
+	}
+	mime := p.MimeType
+	if mime == "" {
+		mime = "image/png"
+	}
+	return "data:" + mime + ";base64," + p.Data
 }
 
 type chatResponse struct {
 	Choices []struct {
 		Message struct {
-			Role      string  `json:"role"`
-			Content   *string `json:"content"`
-			ToolCalls []struct {
+			Role             string  `json:"role"`
+			Content          *string `json:"content"`
+			ReasoningContent string  `json:"reasoning_content"`
+			Reasoning        string  `json:"reasoning"`
+			ToolCalls        []struct {
 				ID       string `json:"id"`
 				Type     string `json:"type"`
 				Function struct {
@@ -306,6 +331,9 @@ func (r chatResponse) toGA() (*ga.ModelResponse, error) {
 	msg := &ga.Message{Role: ga.RoleAssistant}
 	if ch.Message.Content != nil {
 		msg.Content = *ch.Message.Content
+	}
+	if t := firstNonEmpty(ch.Message.ReasoningContent, ch.Message.Reasoning); t != "" {
+		msg.ReasoningContent = t
 	}
 	for _, tc := range ch.Message.ToolCalls {
 		args := strings.TrimSpace(tc.Function.Arguments)
@@ -391,6 +419,7 @@ type chatChunk struct {
 		Delta struct {
 			Content          string `json:"content"`
 			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
 			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
@@ -422,7 +451,7 @@ func (c chatChunk) toGA() *ga.StreamChunk {
 	}
 	ch := c.Choices[0]
 	out.TextDelta = ch.Delta.Content
-	out.ThinkingDelta = ch.Delta.ReasoningContent
+	out.ThinkingDelta = firstNonEmpty(ch.Delta.ReasoningContent, ch.Delta.Reasoning)
 	out.FinishReason = ch.FinishReason
 	for _, tc := range ch.Delta.ToolCalls {
 		out.ToolCalls = append(out.ToolCalls, ga.ToolCallDelta{
@@ -440,4 +469,13 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "..."
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }

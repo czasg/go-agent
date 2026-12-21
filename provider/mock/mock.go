@@ -1,7 +1,6 @@
 package mock
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"sync"
@@ -10,7 +9,8 @@ import (
 )
 
 type Model struct {
-	name string
+	name   string
+	window int
 
 	mu        sync.Mutex
 	responses []*ga.ModelResponse
@@ -18,6 +18,18 @@ type Model struct {
 	i         int
 	requests  []*ga.ModelRequest
 	err       error
+}
+
+func (m *Model) WithWindow(n int) *Model {
+	m.window = n
+	return m
+}
+
+func (m *Model) ContextWindow() int {
+	if m == nil {
+		return 0
+	}
+	return m.window
 }
 
 func New(responses ...*ga.ModelResponse) *Model {
@@ -45,7 +57,7 @@ func (m *Model) Requests() []*ga.ModelRequest {
 	return append([]*ga.ModelRequest(nil), m.requests...)
 }
 
-func (m *Model) Generate(ctx context.Context, req *ga.ModelRequest) (*ga.ModelResponse, error) {
+func (m *Model) Generate(s *ga.Context, req *ga.ModelRequest) (*ga.ModelResponse, error) {
 	m.mu.Lock()
 	m.requests = append(m.requests, req)
 	fn := m.fn
@@ -114,16 +126,31 @@ func ToolCallResponse(text string, calls ...ga.ToolCall) *ga.ModelResponse {
 	}
 }
 
-func Panic(msg string) *ga.ModelResponse {
+// PanicResponse 构造一个“模型调用时 panic”的响应：它永不返回，返回值只是为了让它能直接塞进
+// mock.New(...) 的变参里，用来测引擎对模型层崩溃的处理。
+func PanicResponse(msg string) *ga.ModelResponse {
 	panic(msg)
 }
 
 type StreamingModel struct {
+	window  int
 	mu      sync.Mutex
 	chunks  []*ga.StreamChunk
 	i       int
 	request []*ga.ModelRequest
 	err     error
+}
+
+func (m *StreamingModel) WithWindow(n int) *StreamingModel {
+	m.window = n
+	return m
+}
+
+func (m *StreamingModel) ContextWindow() int {
+	if m == nil {
+		return 0
+	}
+	return m.window
 }
 
 func Stream(chunks ...*ga.StreamChunk) *StreamingModel {
@@ -136,7 +163,7 @@ func StreamError(err error) *StreamingModel {
 
 func (m *StreamingModel) Name() string { return "mock-stream" }
 
-func (m *StreamingModel) Generate(ctx context.Context, req *ga.ModelRequest) (*ga.ModelResponse, error) {
+func (m *StreamingModel) Generate(s *ga.Context, req *ga.ModelRequest) (*ga.ModelResponse, error) {
 	m.mu.Lock()
 	m.request = append(m.request, req)
 	m.mu.Unlock()
@@ -157,7 +184,7 @@ func (m *StreamingModel) build() *ga.ModelResponse {
 	return &ga.ModelResponse{Message: msg}
 }
 
-func (m *StreamingModel) Stream(ctx context.Context, req *ga.ModelRequest) (ga.ModelStream, error) {
+func (m *StreamingModel) Stream(s *ga.Context, req *ga.ModelRequest) (ga.ModelStream, error) {
 	m.mu.Lock()
 	m.request = append(m.request, req)
 	err := m.err

@@ -2,8 +2,6 @@ package openai
 
 import (
 	"bufio"
-	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,14 +18,7 @@ type ResponsesClient struct {
 }
 
 func NewResponses(cfg Config) *ResponsesClient {
-	if cfg.BaseURL == "" {
-		cfg.BaseURL = "https://api.openai.com/v1"
-	}
-	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
-	hc := cfg.HTTPClient
-	if hc == nil {
-		hc = &http.Client{}
-	}
+	cfg, hc := normalize(cfg)
 	return &ResponsesClient{cfg: cfg, hc: hc}
 }
 
@@ -38,26 +29,20 @@ func (c *ResponsesClient) Name() string {
 	return c.cfg.Model
 }
 
-func (c *ResponsesClient) Generate(ctx context.Context, req *ga.ModelRequest) (*ga.ModelResponse, error) {
+func (c *ResponsesClient) ContextWindow() int { return c.cfg.ContextWindow }
+
+func (c *ResponsesClient) Generate(s *ga.Context, req *ga.ModelRequest) (*ga.ModelResponse, error) {
 	body, err := json.Marshal(c.payload(req, false))
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := c.newRequest(ctx, body)
+	httpReq, err := newRequest(s.RunContext(), c.cfg, "/responses", body)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.hc.Do(httpReq)
+	data, err := postJSON(c.hc, httpReq)
 	if err != nil {
 		return nil, err
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("openai: status %d: %s", resp.StatusCode, truncate(string(data), 600))
 	}
 	var out responsesResponse
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -66,29 +51,21 @@ func (c *ResponsesClient) Generate(ctx context.Context, req *ga.ModelRequest) (*
 	return out.toGA()
 }
 
-func (c *ResponsesClient) Stream(ctx context.Context, req *ga.ModelRequest) (ga.ModelStream, error) {
+func (c *ResponsesClient) Stream(s *ga.Context, req *ga.ModelRequest) (ga.ModelStream, error) {
 	body, err := json.Marshal(c.payload(req, true))
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := c.newRequest(ctx, body)
+	httpReq, err := newRequest(s.RunContext(), c.cfg, "/responses", body)
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Accept", "text/event-stream")
-	resp, err := c.hc.Do(httpReq)
+	rc, sc, err := openStream(c.hc, httpReq)
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode >= 300 {
-		defer resp.Body.Close()
-		data, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("openai: status %d: %s", resp.StatusCode, truncate(string(data), 600))
-	}
-	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	return &responsesStream{
-		body:  resp.Body,
+		body:  rc,
 		sc:    sc,
 		calls: map[int]*ga.ToolCallDelta{},
 		items: map[string]int{},
@@ -97,39 +74,28 @@ func (c *ResponsesClient) Stream(ctx context.Context, req *ga.ModelRequest) (ga.
 	}, nil
 }
 
-func (c *ResponsesClient) newRequest(ctx context.Context, body []byte) (*http.Request, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+"/responses", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if c.cfg.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-	}
-	if c.cfg.OrgID != "" {
-		httpReq.Header.Set("OpenAI-Organization", c.cfg.OrgID)
-	}
-	for k, v := range c.cfg.Headers {
-		httpReq.Header.Set(k, v)
-	}
-	return httpReq, nil
-}
-
 func (c *ResponsesClient) payload(req *ga.ModelRequest, stream bool) map[string]any {
 	p := map[string]any{
 		"model": c.cfg.Model,
 		"store": false,
 	}
-	if req.System != "" {
-		p["instructions"] = req.System
+	if c.cfg.MaxTokens > 0 {
+		p["max_output_tokens"] = c.cfg.MaxTokens
+	}
+	if c.replayReasoning() {
+		p["include"] = []string{"reasoning.encrypted_content"}
+	}
+	if req.SystemPrompt != "" {
+		p["instructions"] = req.SystemPrompt
 	}
 
 	items := make([]any, 0, len(req.Messages))
+	replay := c.replayReasoning()
 	for _, m := range req.Messages {
 		if m == nil {
 			continue
 		}
-		items = append(items, responsesInputItems(m)...)
+		items = append(items, responsesInputItems(m, replay)...)
 	}
 	p["input"] = items
 
@@ -177,6 +143,10 @@ func (c *ResponsesClient) payload(req *ga.ModelRequest, stream bool) map[string]
 	return p
 }
 
+func (c *ResponsesClient) replayReasoning() bool {
+	return c.cfg.ReplayReasoning == nil || *c.cfg.ReplayReasoning
+}
+
 func applyResponsesFormat(p map[string]any, v any) {
 	rf, ok := v.(map[string]any)
 	if !ok {
@@ -212,17 +182,32 @@ func mergeReasoningEffort(p map[string]any, v any) any {
 	return map[string]any{"effort": v}
 }
 
-func responsesInputItems(m *ga.Message) []any {
+func responsesInputItems(m *ga.Message, replay bool) []any {
 	switch m.Role {
 	case ga.RoleTool:
 		item := map[string]any{
 			"type":    "function_call_output",
 			"call_id": m.ToolCallID,
-			"output":  m.Content,
+			"output":  responsesToolOutput(m),
 		}
 		return []any{item}
 	case ga.RoleAssistant:
 		var out []any
+		if replay {
+			for _, r := range m.Reasoning {
+				if r.Type != "reasoning" || r.Data == "" {
+					continue
+				}
+				item := map[string]any{"type": "reasoning", "encrypted_content": r.Data}
+				if r.ID != "" {
+					item["id"] = r.ID
+				}
+				if r.Text != "" {
+					item["summary"] = []any{map[string]any{"type": "summary_text", "text": r.Text}}
+				}
+				out = append(out, item)
+			}
+		}
 		if text := assistantText(m); text != "" {
 			out = append(out, map[string]any{
 				"type":    "message",
@@ -270,13 +255,13 @@ func responsesInputItems(m *ga.Message) []any {
 		}
 		for _, pt := range m.MultiContent {
 			switch pt.Type {
-			case "image":
-				img := map[string]any{"type": "input_image", "image_url": pt.URL}
+			case ga.PartImage:
+				img := map[string]any{"type": "input_image", "image_url": imageURL(pt)}
 				if pt.Detail != "" {
 					img["detail"] = pt.Detail
 				}
 				parts = append(parts, img)
-			case "text":
+			case ga.PartText:
 				parts = append(parts, map[string]any{"type": "input_text", "text": pt.Text})
 			}
 		}
@@ -287,11 +272,34 @@ func responsesInputItems(m *ga.Message) []any {
 	}
 }
 
+func responsesToolOutput(m *ga.Message) any {
+	if len(m.MultiContent) == 0 {
+		return m.Content
+	}
+	parts := make([]any, 0, len(m.MultiContent)+1)
+	if m.Content != "" {
+		parts = append(parts, map[string]any{"type": "input_text", "text": m.Content})
+	}
+	for _, p := range m.MultiContent {
+		switch p.Type {
+		case ga.PartImage:
+			img := map[string]any{"type": "input_image", "image_url": imageURL(p)}
+			if p.Detail != "" {
+				img["detail"] = p.Detail
+			}
+			parts = append(parts, img)
+		case ga.PartText:
+			parts = append(parts, map[string]any{"type": "input_text", "text": p.Text})
+		}
+	}
+	return parts
+}
+
 func assistantText(m *ga.Message) string {
 	var b strings.Builder
 	b.WriteString(m.Content)
 	for _, p := range m.MultiContent {
-		if p.Type != "text" || p.Text == "" {
+		if p.Type != ga.PartText || p.Text == "" {
 			continue
 		}
 		if b.Len() > 0 {
@@ -309,15 +317,16 @@ type responsesContent struct {
 }
 
 type responsesItem struct {
-	ID        string             `json:"id"`
-	Type      string             `json:"type"`
-	Role      string             `json:"role"`
-	Status    string             `json:"status"`
-	Content   []responsesContent `json:"content"`
-	CallID    string             `json:"call_id"`
-	Name      string             `json:"name"`
-	Arguments string             `json:"arguments"`
-	Summary   []responsesContent `json:"summary"`
+	ID               string             `json:"id"`
+	Type             string             `json:"type"`
+	Role             string             `json:"role"`
+	Status           string             `json:"status"`
+	Content          []responsesContent `json:"content"`
+	CallID           string             `json:"call_id"`
+	Name             string             `json:"name"`
+	Arguments        string             `json:"arguments"`
+	Summary          []responsesContent `json:"summary"`
+	EncryptedContent string             `json:"encrypted_content"`
 }
 
 type responsesUsageJSON struct {
@@ -400,7 +409,11 @@ func (r responsesResponse) toGA() (*ga.ModelResponse, error) {
 				Arguments: json.RawMessage(args),
 			})
 		case "reasoning":
-			for _, s := range it.Summary {
+			parts := it.Summary
+			if len(parts) == 0 {
+				parts = it.Content
+			}
+			for _, s := range parts {
 				if s.Text == "" {
 					continue
 				}
@@ -412,9 +425,7 @@ func (r responsesResponse) toGA() (*ga.ModelResponse, error) {
 		}
 	}
 	msg.Content = text.String()
-	if thinking.Len() > 0 {
-		msg.MultiContent = append(msg.MultiContent, ga.Part{Type: "thinking", Text: thinking.String()})
-	}
+	msg.ReasoningContent = thinking.String()
 	usage := r.Usage.toGA()
 	u := usage
 	msg.Usage = &u
@@ -527,7 +538,7 @@ func (s *responsesStream) handle(ev responsesEvent) (*ga.StreamChunk, error) {
 		if ev.Delta == "" {
 			return nil, nil
 		}
-		return &ga.StreamChunk{ThinkingDelta: ev.Delta}, nil
+		return &ga.StreamChunk{ThinkingDelta: ev.Delta, ThinkingIndex: s.itemIndex(ev)}, nil
 	case "response.function_call_arguments.delta":
 		idx, ok := s.index(ev)
 		if !ok || ev.Delta == "" {
@@ -592,6 +603,15 @@ func (s *responsesStream) itemDone(ev responsesEvent) *ga.StreamChunk {
 		s.items[ev.Item.ID] = ev.OutputIndex
 	}
 	switch ev.Item.Type {
+	case "reasoning":
+		if ev.Item.EncryptedContent == "" {
+			return nil
+		}
+		return &ga.StreamChunk{ThinkingIndex: ev.OutputIndex, Reasoning: &ga.Reasoning{
+			Type: "reasoning",
+			ID:   ev.Item.ID,
+			Data: ev.Item.EncryptedContent,
+		}}
 	case "function_call":
 		idx := ev.OutputIndex
 		full := ev.Item.Arguments
@@ -638,6 +658,15 @@ func (s *responsesStream) itemDone(ev responsesEvent) *ga.StreamChunk {
 		return &ga.StreamChunk{TextDelta: b.String()}
 	}
 	return nil
+}
+
+func (s *responsesStream) itemIndex(ev responsesEvent) int {
+	if ev.ItemID != "" {
+		if idx, ok := s.items[ev.ItemID]; ok {
+			return idx
+		}
+	}
+	return ev.OutputIndex
 }
 
 func (s *responsesStream) index(ev responsesEvent) (int, bool) {

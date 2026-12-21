@@ -15,7 +15,12 @@ type FS struct {
 	hint      string
 
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*pathLock
+}
+
+type pathLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 type Option func(*FS)
@@ -24,8 +29,16 @@ func WithDir(dir string) Option {
 	return func(f *FS) { f.workspace = dir }
 }
 
+// New 创建文件系统插件：四个工具（read_file / write_file / edit_file / terminal）
+// 加一段运行环境 system section。
+//
+//	fs := filesystem.New(filesystem.WithDir(`C:\repo`))
+//	a := ga.New(ga.WithModel(m), fs.Options()...)
+//
+// WithDir 指定的目录既是文件工具解析相对路径的基准，也是 terminal 的工作目录；不传则
+// 按进程当前目录走，绝对路径不受影响。同一个路径的并发写会按路径串行。
 func New(opts ...Option) *FS {
-	f := &FS{locks: map[string]*sync.Mutex{}}
+	f := &FS{locks: map[string]*pathLock{}}
 	for _, o := range opts {
 		if o != nil {
 			o(f)
@@ -55,12 +68,7 @@ func (f *FS) Options() []ga.Option {
 	}
 }
 
-func (f *FS) Install(a *ga.Agent) {
-	a.Tools.Add(f.tools...)
-	a.BindHooks(f)
-}
-
-func (f *FS) OnRunStart(c *ga.Context) {
+func (f *FS) OnStart(c *ga.Context) {
 	c.SetSystemSection("env", f.hint)
 }
 
@@ -85,10 +93,19 @@ func (f *FS) lockPath(path string) func() {
 	f.mu.Lock()
 	l, ok := f.locks[path]
 	if !ok {
-		l = &sync.Mutex{}
+		l = &pathLock{}
 		f.locks[path] = l
 	}
+	l.refs++
 	f.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		f.mu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(f.locks, path)
+		}
+		f.mu.Unlock()
+	}
 }

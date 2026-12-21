@@ -2,8 +2,6 @@ package approve
 
 import (
 	"context"
-	"encoding/json"
-	"slices"
 
 	ga "github.com/czasg/go-agent"
 )
@@ -17,57 +15,35 @@ type Approver interface {
 	Approve(ctx context.Context, call *ga.ToolCall) (Decision, error)
 }
 
-type Options struct {
-	Tools []string
-}
-
-func WithTools(names ...string) func(*Options) {
-	return func(o *Options) { o.Tools = append([]string(nil), names...) }
-}
-
-type Hook struct {
-	approver Approver
-	opts     Options
-}
-
-func New(a Approver, opts ...func(*Options)) *Hook {
-	o := Options{}
-	for _, fn := range opts {
-		if fn != nil {
-			fn(&o)
+// Middleware 在工具执行前插入一道人工审批，拒绝时不调用工具，只把拒绝原因当作业务错误
+// 回给模型，让模型自己换个做法。适用于删文件、改配置、执行命令这类不可逆操作。
+//
+// 审批范围用 ToolBox 控制，不要给所有工具都挂：
+//
+//	type cliApprover struct{}
+//
+//	func (cliApprover) Approve(ctx context.Context, call *ga.ToolCall) (approve.Decision, error) {
+//		fmt.Printf("%s %s\n允许执行？(y/N) ", call.Name, call.Arguments)
+//		var s string
+//		fmt.Scanln(&s)
+//		return approve.Decision{Approved: s == "y", Reason: "用户选择不执行"}, nil
+//	}
+//
+//	a := ga.New(
+//		ga.WithModel(m),
+//		ga.WithTools(terminal, readFile),
+//	)
+//	a.Tools.UseFor([]string{"terminal"}, approve.Middleware(cliApprover{}))
+//
+// 传 nil 时中间件原样放行，可在配置里关掉审批而不用改装配代码。
+// Approve 返回 error 时以 IsError 结果回给模型，run 继续，模型可换个做法再试。
+func Middleware(a Approver) ga.ToolHandlerMiddleware {
+	return func(next ga.ToolHandler, t *ga.Tool) ga.ToolHandler {
+		if a == nil {
+			return next
 		}
-	}
-	return &Hook{approver: a, opts: o}
-}
-
-func (h *Hook) OnToolStart(c *ga.Context, call *ga.ToolCall, t *ga.Tool) ga.Decision {
-	if h == nil || h.approver == nil || call == nil || !h.match(call.Name) {
-		return ga.Next()
-	}
-	d, err := h.approver.Approve(c, call)
-	if err != nil {
-		return ga.Fail(err)
-	}
-	if !d.Approved {
-		if d.Reason != "" {
-			return ga.SkipText("用户拒绝执行此操作: " + d.Reason)
-		}
-		return ga.SkipText("用户拒绝执行此操作")
-	}
-	return ga.Next()
-}
-
-func (h *Hook) match(name string) bool {
-	return len(h.opts.Tools) == 0 || slices.Contains(h.opts.Tools, name)
-}
-
-func Middleware(name string, a Approver) ga.ToolHandlerMiddleware {
-	return func(next ga.ToolHandler) ga.ToolHandler {
-		return func(c *ga.Context, args json.RawMessage) *ga.ToolResult {
-			if a == nil {
-				return next(c, args)
-			}
-			d, err := a.Approve(c, &ga.ToolCall{Name: name, Arguments: args})
+		return func(c *ga.Context, call *ga.ToolCall) *ga.ToolResult {
+			d, err := a.Approve(c.RunContext(), call)
 			if err != nil {
 				return ga.Err(err)
 			}
@@ -77,14 +53,7 @@ func Middleware(name string, a Approver) ga.ToolHandlerMiddleware {
 				}
 				return ga.Result("用户拒绝执行此操作")
 			}
-			return next(c, args)
+			return next(c, call)
 		}
 	}
-}
-
-func Install(agent *ga.Agent, a Approver, opts ...func(*Options)) *ga.Agent {
-	if agent == nil || a == nil {
-		return agent
-	}
-	return agent.BindHooks(New(a, opts...))
 }

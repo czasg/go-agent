@@ -16,14 +16,18 @@ import (
 const (
 	DefaultThreshold = 4096
 	DefaultHead      = 512
-	DefaultDir       = "~/.ga/offload"
+	DefaultDir       = ".ga/offload"
+	DefaultSkipName  = "read_file"
 )
+
+type SkipFilter func(c *ga.Context, call *ga.ToolCall, res *ga.ToolResult) bool
 
 type Options struct {
 	Threshold int
 	Head      int
 	Dir       string
 	Skip      []string
+	SkipWhere []SkipFilter
 }
 
 func WithThreshold(n int) func(*Options) {
@@ -51,15 +55,38 @@ func WithDir(dir string) func(*Options) {
 }
 
 func WithSkip(names ...string) func(*Options) {
-	return func(o *Options) { o.Skip = names }
+	return func(o *Options) { o.Skip = append(o.Skip, names...) }
+}
+
+func WithSkipWhere(filters ...SkipFilter) func(*Options) {
+	return func(o *Options) {
+		for _, f := range filters {
+			if f != nil {
+				o.SkipWhere = append(o.SkipWhere, f)
+			}
+		}
+	}
 }
 
 type Hook struct {
 	opts Options
 }
 
+// New 创建超长输出卸载插件。工具输出超过阈值时写到磁盘，正文只留开头一段加路径，
+// 模型需要全文再用文件工具去读。
+//
+//	h := offload.New(
+//		offload.WithThreshold(4096),
+//		offload.WithDir(`C:\repo\.ga\offload`),
+//	)
+//	a := ga.New(ga.WithModel(m), ga.WithHooks(h))
+//
+// 只处理满足全部条件的输出：非 IsError、纯文本（无 MultiContent）、超过阈值、未被
+// Skip 名单命中（默认跳过 read_file，避免"读文件→卸载→再读"，死循环）。
+// SkipWhere 可按调用内容动态跳过。默认目录是 $HOME/.ga/offload，按日期分目录。
+// 落盘失败时原样返回，不影响工具本身。
 func New(opts ...func(*Options)) *Hook {
-	o := Options{Threshold: DefaultThreshold, Head: DefaultHead, Dir: DefaultDir}
+	o := Options{Threshold: DefaultThreshold, Head: DefaultHead}
 	for _, fn := range opts {
 		if fn != nil {
 			fn(&o)
@@ -71,10 +98,33 @@ func New(opts ...func(*Options)) *Hook {
 	if o.Head <= 0 {
 		o.Head = DefaultHead
 	}
-	if o.Dir == "" {
-		o.Dir = DefaultDir
+	if !slices.Contains(o.Skip, DefaultSkipName) {
+		o.Skip = append([]string{DefaultSkipName}, o.Skip...)
 	}
+	o.Dir = expandDir(o.Dir)
 	return &Hook{opts: o}
+}
+
+func expandDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return filepath.Join(homeDir(), DefaultDir)
+	}
+	if dir == "~" {
+		return homeDir()
+	}
+	if strings.HasPrefix(dir, "~/") || strings.HasPrefix(dir, `~\`) {
+		return filepath.Join(homeDir(), dir[2:])
+	}
+	return dir
+}
+
+func homeDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "."
+	}
+	return home
 }
 
 func (h *Hook) OnToolEnd(c *ga.Context, call *ga.ToolCall, res *ga.ToolResult) ga.Decision {
@@ -87,6 +137,11 @@ func (h *Hook) OnToolEnd(c *ga.Context, call *ga.ToolCall, res *ga.ToolResult) g
 	}
 	if slices.Contains(h.opts.Skip, call.Name) {
 		return ga.Next()
+	}
+	for _, f := range h.opts.SkipWhere {
+		if f(c, call, res) {
+			return ga.Next()
+		}
 	}
 
 	path, err := h.write(call.Name, res.Content)

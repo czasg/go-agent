@@ -31,6 +31,22 @@ const description = `向用户提问并等待回复。支持一次提 1-4 个问
 - 禁止在选项中包含"其他"、"自定义"、"以上都不是"等兜底选项
 - 选项应当互斥且覆盖主要场景`
 
+// New 创建提问工具。工具返回 AsStop，调用它的那一轮就地结束，Run 带着
+// Reason=StopByTool 返回；用户作答后用 Reply 把答案写回那条 tool 消息，
+// 再把同一个 Context 交给 Run 即可接着走。
+//
+//	a := ga.New(ga.WithModel(m), ga.WithTools(ask.New()))
+//
+//	c := a.NewContext()
+//	r, _ := c.Run(ctx, ga.UserMessage("帮我选个数据库"))
+//	if qs := ask.Parse(r); len(qs) > 0 {
+//		answer := promptUser(qs)
+//		ask.Reply(c, answer)
+//		r, _ = c.Run(ctx) // 不传输入即续写同一份历史
+//	}
+//
+// Parse 与 Reply 只在 res.StopTool 确实是本工具时才生效，其它原因结束的 run
+// 返回空列表 / false；res 传 nil 时退回读会话记账。
 func New() *ga.Tool {
 	return ga.NewTool(toolName, description,
 		func(c *ga.Context, in Params) *ga.ToolResult {
@@ -43,7 +59,10 @@ func New() *ga.Tool {
 }
 
 func Parse(res *ga.RunResult) []*Question {
-	if res == nil || res.StopTool == nil {
+	if res == nil || res.Reason != ga.StopByTool || res.StopTool == nil {
+		return nil
+	}
+	if res.StopTool.Name != toolName {
 		return nil
 	}
 	var in Params
@@ -53,14 +72,38 @@ func Parse(res *ga.RunResult) []*Question {
 	return in.Questions
 }
 
-func Reply(a *ga.Agent, res *ga.RunResult, answer string) bool {
-	if a == nil || res == nil {
+// Reply 把用户答案写回 c 里那条提问工具的返回消息，之后 c.Run(...) 即可接着走。
+func Reply(c *ga.Context, answer string) bool {
+	return ReplyTo(c, nil, answer)
+}
+
+// ReplyTo 依据 res 判定"这次 Run 停在提问工具上"；res 为 nil 时看会话记账。
+func ReplyTo(c *ga.Context, res *ga.RunResult, answer string) bool {
+	if c == nil {
 		return false
 	}
-	if res.StopReason != ga.StopByTool || res.StopTool == nil || res.StopTool.Name != toolName {
+	var stop *ga.ToolCall
+	if res != nil {
+		if res.Reason != ga.StopByTool {
+			return false
+		}
+		stop = res.StopTool
+	} else {
+		if c.StopTool == nil {
+			return false
+		}
+		stop = c.StopTool
+	}
+	if stop == nil || stop.Name != toolName {
 		return false
 	}
-	msg := res.StopMessage()
+	var msg *ga.Message
+	for _, m := range c.Messages() {
+		if m.Role == ga.RoleTool && m.ToolCallID == stop.ID {
+			msg = m
+			break
+		}
+	}
 	if msg == nil {
 		return false
 	}
@@ -68,7 +111,7 @@ func Reply(a *ga.Agent, res *ga.RunResult, answer string) bool {
 	if answer == "" {
 		return false
 	}
-	return a.Update(msg.ID, func(m *ga.Message) {
+	return c.Update(msg.ID, func(m *ga.Message) {
 		m.Content = answer
 		m.MultiContent = nil
 	})

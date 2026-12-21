@@ -2,7 +2,10 @@ package ga
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -13,10 +16,26 @@ import (
 type Scope int
 
 const (
-	ScopePersist Scope = iota
-	ScopeTurn
-	ScopeCall
+	ScopeHistory Scope = -1 // 落历史，不挂请求
+	ScopeCall    Scope = 1  // 只挂下一次请求
 )
+
+// ScopeFor 让注入的消息连续挂接下来 n 次模型调用，不落历史。
+func ScopeFor(n int) Scope {
+	if n < 0 {
+		return ScopeHistory
+	}
+	if n == 0 {
+		return ScopeCall
+	}
+	return Scope(n)
+}
+
+// staged 是一条等待结算的注入消息。live 为负表示结算时落历史，否则是还能活几次请求。
+type staged struct {
+	msg  *Message
+	live int
+}
 
 type EventsMode int
 
@@ -26,62 +45,127 @@ const (
 	EventsOwn
 )
 
+// Context 是一条会话：历史、注入、用量。用 NewContext 建，c.Run(ctx, input...) 推进。
 type Context struct {
-	context.Context
+	Agent  *Agent
+	RunID  string
+	Parent string
+	Root   string
+	Depth  int
+	Runs   int
 
-	Agent    *Agent
-	RunID    string
-	Parent   string
-	Root     string
-	Depth    int
-	Turn     int
-	StopTool *ToolCall
+	tools *ToolBox
+
+	Turn       int
+	StopTool   *ToolCall
+	Final      *Message
+	StopReason StopReason
 
 	mu       sync.Mutex
 	emitter  Emitter
-	seq      *seqCounter
 	span     string
 	parent   *Context
 	mode     EventsMode
 	internal bool
 
-	turnMsgs []*Message
-	callMsgs []*Message
-	sysSec   map[string]string
-	usage    Usage
+	instruction string
+	messages    []*Message
+	staged      []staged
+	runAdded    []*Message
+	turnAdded   []*Message
+	sysSec      map[string]string
+	usage       Usage
+	turnUsage   Usage
+	runUsage    Usage
+	data        map[string]string
 
 	aborted atomic.Bool
 	closed  atomic.Bool
+
+	// 最近一次 Run 的取消链。
+	ctx context.Context
+
+	running atomic.Bool
+
+	stampMu    sync.Mutex
+	stampRun   time.Time
+	stampTurn  time.Time
+	stampModel time.Time
+}
+
+// RunContext 是本次 Run 的取消链，工具/hook 从 ctx 取值时用它。
+func (c *Context) RunContext() context.Context {
+	if c == nil || c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
+}
+
+// setRunContext 记录这一次 Run 的取消链。
+func (c *Context) setRunContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.ctx = ctx
 }
 
 func (c *Context) Tools() *ToolBox {
-	if c == nil || c.Agent == nil {
+	if c == nil {
 		return nil
 	}
-	return c.Agent.Tools
+	return c.tools
 }
 
+// Inject 把消息挂进暂存区，模型调用前统一结算。
+// 那之前历史可能是「tool_calls 已发、结果未回」，工具里、钩子里、别的 goroutine 里随时调都安全。
 func (c *Context) Inject(m *Message, s Scope) {
 	if c == nil || m == nil {
 		return
 	}
-	if m.Meta == nil {
-		m.Meta = map[string]any{}
+	c.mu.Lock()
+	c.staged = append(c.staged, staged{msg: m, live: int(s)})
+	c.mu.Unlock()
+}
+
+// settleStaged 在模型调用前结算：负数 live 落历史，其余挂本次请求。
+// 返回本次请求要附上的全部注入消息（含刚落历史的那几条）。
+func (c *Context) settleStaged() []*Message {
+	c.mu.Lock()
+	queue := c.staged
+	c.staged = nil
+	c.mu.Unlock()
+
+	out := make([]*Message, 0, len(queue))
+	var history []*Message
+	var kept []staged
+	for _, s := range queue {
+		out = append(out, s.msg)
+		if s.live < 0 {
+			history = append(history, s.msg)
+			continue
+		}
+		if s.live--; s.live > 0 {
+			kept = append(kept, s)
+		}
 	}
-	switch s {
-	case ScopeTurn:
-		m.Meta[metaEphemeral] = "turn"
+
+	c.produce(history...)
+	if len(kept) > 0 {
 		c.mu.Lock()
-		c.turnMsgs = append(c.turnMsgs, m)
+		c.staged = kept
 		c.mu.Unlock()
-	case ScopeCall:
-		m.Meta[metaEphemeral] = "call"
-		c.mu.Lock()
-		c.callMsgs = append(c.callMsgs, m)
-		c.mu.Unlock()
-	default:
-		c.Agent.appendFrom(c, m)
 	}
+	return out
+}
+
+// dropStaged 没进过任何请求，落历史也没有意义，直接丢弃。
+func (c *Context) dropStaged() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.staged = nil
+	c.mu.Unlock()
 }
 
 func (c *Context) InjectText(role Role, text string, s Scope) {
@@ -89,10 +173,52 @@ func (c *Context) InjectText(role Role, text string, s Scope) {
 }
 
 func (c *Context) Emit(ev Event) {
-	if c == nil || c.Agent == nil {
+	if c == nil {
 		return
 	}
-	c.Agent.emitEvent(c, ev)
+	c.emit(ev)
+}
+
+func (c *Context) currentEmitter() Emitter {
+	c.mu.Lock()
+	em := c.emitter
+	c.mu.Unlock()
+	return em
+}
+
+// setEmitter 替换 emitter（主要给 RunAsync 用），返回恢复函数。
+func (c *Context) setEmitter(fn Emitter) func() {
+	c.mu.Lock()
+	prev := c.emitter
+	c.emitter = fn
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		c.emitter = prev
+		c.mu.Unlock()
+	}
+}
+
+// emit 是事件的唯一出口：补齐跟踪字段与耗时后交给 emitter。
+func (c *Context) emit(ev Event) {
+	if c == nil {
+		return
+	}
+	c.fillEvent(&ev)
+	em := c.currentEmitter()
+	if em == nil {
+		return
+	}
+	if ev.Time.IsZero() {
+		ev.Time = time.Now()
+	}
+	c.stamp(&ev)
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "ga: emitter panicked on %s: %v\n", ev.Type, r)
+		}
+	}()
+	em(ev)
 }
 
 func (c *Context) SetSystemSection(key, text string) {
@@ -145,36 +271,21 @@ func (c *Context) SystemSections() []string {
 	return out
 }
 
-func (c *Context) SetState(k string, v any) {
-	if c == nil || c.Agent == nil {
-		return
+// GetState 取 state 并断言为目标类型；键不存在或存的是别的类型都返回 false。
+func GetState[T any](c *Context, k string) (T, bool) {
+	var zero T
+	if c == nil {
+		return zero, false
 	}
-	a := c.Agent
-	a.stateMu.Lock()
-	if a.State == nil {
-		a.State = map[string]any{}
+	v, ok := c.State(k)
+	if !ok {
+		return zero, false
 	}
-	if v == nil {
-		delete(a.State, k)
-	} else {
-		a.State[k] = v
+	var t T
+	if err := json.Unmarshal([]byte(v), &t); err != nil {
+		return zero, false
 	}
-	a.stateMu.Unlock()
-}
-
-func (c *Context) GetState(k string) (any, bool) {
-	if c == nil || c.Agent == nil {
-		return nil, false
-	}
-	c.Agent.stateMu.RLock()
-	defer c.Agent.stateMu.RUnlock()
-	v, ok := c.Agent.State[k]
-	return v, ok
-}
-
-func (c *Context) State(key string) any {
-	v, _ := c.GetState(key)
-	return v
+	return t, true
 }
 
 func (c *Context) AbortTool() {
@@ -184,52 +295,140 @@ func (c *Context) AbortTool() {
 	c.aborted.Store(true)
 }
 
+func (c *Context) beginRun() {
+	c.mu.Lock()
+	c.staged = nil
+	c.runAdded = nil
+	c.turnAdded = nil
+	c.Turn = 0
+	c.StopReason = StopNone
+	c.StopTool = nil
+	c.Final = nil
+	c.turnUsage = Usage{}
+	c.runUsage = Usage{}
+	c.aborted.Store(false)
+	c.mu.Unlock()
+}
+
 func (c *Context) beginTurn() {
 	c.mu.Lock()
-	c.turnMsgs = nil
+	c.turnAdded = nil
+	c.turnUsage = Usage{}
 	c.mu.Unlock()
 }
 
-func (c *Context) pending() []*Message {
+func (c *Context) TurnMessages() []*Message {
+	if c == nil {
+		return nil
+	}
 	c.mu.Lock()
-	out := make([]*Message, 0, len(c.turnMsgs)+len(c.callMsgs))
-	out = append(out, c.turnMsgs...)
-	out = append(out, c.callMsgs...)
-	c.callMsgs = nil
-	c.mu.Unlock()
-	return out
+	defer c.mu.Unlock()
+	return append([]*Message(nil), c.turnAdded...)
 }
 
-func (c *Context) takeCallMsgs() []*Message {
+func (c *Context) RunMessages() []*Message {
+	if c == nil {
+		return nil
+	}
 	c.mu.Lock()
-	out := c.callMsgs
-	c.callMsgs = nil
-	c.mu.Unlock()
-	return out
+	defer c.mu.Unlock()
+	return append([]*Message(nil), c.runAdded...)
 }
 
+// produce 登记一条引擎自己产出的消息。
+func (c *Context) produce(msgs ...*Message) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	for _, m := range msgs {
+		if m = c.admit(m); m != nil {
+			c.messages = append(c.messages, m)
+			c.runAdded = append(c.runAdded, m)
+			c.turnAdded = append(c.turnAdded, m)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *Context) Text() string {
+	if c == nil || c.Final == nil {
+		return ""
+	}
+	return c.Final.Text()
+}
+
+func (c *Context) TurnUsage() Usage {
+	if c == nil {
+		return Usage{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.turnUsage
+}
+
+// RunUsage 是当前（或刚结束的）这次 Run 内所有轮次的累计用量；OnRunEnd 里可用它记账。
+func (c *Context) RunUsage() Usage {
+	if c == nil {
+		return Usage{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.runUsage
+}
+
+// TotalUsage 是这条会话从头到现在的累计用量（含所有 Run）。
+func (c *Context) TotalUsage() Usage { return c.Usage() }
+
+func (c *Context) Usage() Usage {
+	if c == nil {
+		return Usage{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.usage
+}
+
+// account 把一次模型调用的用量计入会话、本次 Run、本轮：
+// runUsage 是本 Run 内所有轮的累加，快照时给 RunResult.Usage；turnUsage 只到本轮结束。
+func (c *Context) account(u Usage) {
+	if c == nil || u.Zero() {
+		return
+	}
+	c.mu.Lock()
+	c.usage = c.usage.Add(u)
+	c.turnUsage = c.turnUsage.Add(u)
+	c.runUsage = c.runUsage.Add(u)
+	c.mu.Unlock()
+}
+
+// Child 从本会话派生一条子会话：事件归属、深度与 span 挂在本会话下，历史取自 a 的种子。
 func (c *Context) Child(a *Agent, mode EventsMode) *Context {
 	child := &Context{
-		Context:  c,
+		ctx:      c.ctx,
 		Agent:    a,
-		RunID:    newID("run"),
+		RunID:    newID(),
 		Parent:   c.RunID,
 		Root:     c.Root,
 		Depth:    c.Depth + 1,
-		seq:      c.seq,
 		parent:   c,
 		mode:     mode,
 		internal: mode != EventsOwn,
+		tools:    a.Tools.Clone(),
 	}
 	child.span = c.span + "/" + child.RunID
+	child.instruction = a.instruction
+	child.data = cloneState(a.initial)
+	child.messages = append([]*Message(nil), a.seed...)
 	switch mode {
 	case EventsSilent:
 		child.emitter = nil
 	case EventsOwn:
 		child.emitter = a.Emitter
 	default:
-		child.emitter = c.emitter
+		child.emitter = c.currentEmitter()
 	}
+	child.fireStart()
 	return child
 }
 
@@ -249,7 +448,7 @@ func (c *Context) Close() {
 	}
 	p := c.parent
 	if p.Agent != nil {
-		p.Agent.account(p, u)
+		p.account(u)
 		return
 	}
 	p.mu.Lock()
@@ -257,32 +456,61 @@ func (c *Context) Close() {
 	p.mu.Unlock()
 }
 
-func (c *Context) Deadline() (time.Time, bool) {
-	if c == nil || c.Context == nil {
-		return time.Time{}, false
+// Run 推进这条会话：model → tool → model 直到停止，返回本次 Run 的结果快照。
+func (c *Context) Run(ctx context.Context, input ...*Message) (*RunResult, error) {
+	if ctx == nil {
+		return nil, &RunError{Stage: "run", Err: errors.New("ga: context empty")}
 	}
-	return c.Context.Deadline()
+	if c == nil || c.Agent == nil {
+		return nil, &RunError{Stage: "run", Err: errors.New("ga: context has no agent")}
+	}
+	a := c.Agent
+	if a.Model == nil {
+		return nil, &RunError{Stage: "model", Err: errors.New("ga: model not set")}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, &RunError{Stage: "run", Err: err}
+	}
+	if !c.running.CompareAndSwap(false, true) {
+		return nil, &RunError{Stage: "run", Err: ErrRunBusy}
+	}
+	defer c.running.Store(false)
+	c.Tools().freeze()
+	c.setRunContext(ctx)
+	return a.loop(c, input)
 }
 
-func (c *Context) Done() <-chan struct{} {
-	if c == nil || c.Context == nil {
-		return nil
+func (c *Context) stamp(ev *Event) {
+	if c == nil {
+		return
 	}
-	return c.Context.Done()
+	at := ev.Time
+	if at.IsZero() {
+		at = time.Now()
+	}
+	c.stampMu.Lock()
+	defer c.stampMu.Unlock()
+	switch ev.Type {
+	case EvRunStart:
+		c.stampRun = at
+	case EvRunEnd:
+		ev.Dur = spanSince(c.stampRun, at)
+	case EvTurnStart:
+		c.stampTurn = at
+	case EvTurnEnd:
+		ev.Dur = spanSince(c.stampTurn, at)
+	case EvModelStart:
+		c.stampModel = at
+	case EvModelEnd:
+		ev.Dur = spanSince(c.stampModel, at)
+	}
 }
 
-func (c *Context) Err() error {
-	if c == nil || c.Context == nil {
-		return nil
+func spanSince(from, to time.Time) time.Duration {
+	if from.IsZero() || to.IsZero() || to.Before(from) {
+		return 0
 	}
-	return c.Context.Err()
-}
-
-func (c *Context) Value(key any) any {
-	if c == nil || c.Context == nil {
-		return nil
-	}
-	return c.Context.Value(key)
+	return to.Sub(from)
 }
 
 func (c *Context) fillEvent(ev *Event) {
@@ -296,176 +524,17 @@ func (c *Context) fillEvent(ev *Event) {
 		ev.Owner = c.Agent.Name
 	}
 	ev.Internal = c.internal
-	ev.TraceID = TraceIDFrom(c.Context)
+	ev.TraceID = TraceIDFrom(c.ctx)
 }
 
-func (c *Context) runHook(name string, fn func() Decision) (d Decision) {
-	defer func() {
-		if r := recover(); r != nil {
-			err := fmt.Errorf("hook %s panicked: %v", name, r)
-			c.Agent.emitEvent(c, Event{Type: EvError, Data: ErrorEvent{Stage: "hook", Err: err}})
-			d = Fail(err)
-		}
-	}()
-	d = fn()
-	if d.Kind != KindNext {
-		c.Agent.emitEvent(c, Event{Type: EvHook, Data: HookEvent{Name: name, Kind: kindName(d.Kind), Reason: d.Reason}})
-	}
-	return d
-}
-
-func (c *Context) fireRunStart() {
-	for _, h := range c.Agent.Hooks.RunStart {
-		if h == nil {
-			continue
-		}
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					err := fmt.Errorf("hook %T.OnRunStart panicked: %v", h, r)
-					c.Agent.emitEvent(c, Event{Type: EvError, Data: ErrorEvent{Stage: "hook", Err: err}})
-				}
-			}()
-			h(c)
-		}()
-	}
-}
-
-func (c *Context) fireTurnStart() Decision {
-	for _, h := range c.Agent.Hooks.TurnStart {
-		if h == nil {
-			continue
-		}
-		if d := c.runHook("OnTurnStart", func() Decision { return h(c) }); d.Kind != KindNext {
-			return d
-		}
-	}
-	return Next()
-}
-
-func (c *Context) fireModelStart(req *ModelRequest) Decision {
-	for _, h := range c.Agent.Hooks.ModelStart {
-		if h == nil {
-			continue
-		}
-		if d := c.runHook("OnModelStart", func() Decision { return h(c, req) }); d.Kind != KindNext {
-			return d
-		}
-	}
-	return Next()
-}
-
-func (c *Context) fireModelEnd(resp *ModelResponse) Decision {
-	for _, h := range c.Agent.Hooks.ModelEnd {
-		if h == nil {
-			continue
-		}
-		if d := c.runHook("OnModelEnd", func() Decision { return h(c, resp) }); d.Kind != KindNext {
-			return d
-		}
-	}
-	return Next()
-}
-
-func (c *Context) fireToolStart(call *ToolCall, t *Tool) Decision {
-	for _, h := range c.Agent.Hooks.ToolStart {
-		if h == nil {
-			continue
-		}
-		if d := c.runHook("OnToolStart", func() Decision { return h(c, call, t) }); d.Kind != KindNext {
-			return d
-		}
-	}
-	return Next()
-}
-
-func (c *Context) fireToolEnd(call *ToolCall, res *ToolResult) Decision {
-	for _, h := range c.Agent.Hooks.ToolEnd {
-		if h == nil {
-			continue
-		}
-		if d := c.runHook("OnToolEnd", func() Decision { return h(c, call, res) }); d.Kind != KindNext {
-			return d
-		}
-	}
-	return Next()
-}
-
-func (c *Context) fireTurnEnd() Decision {
-	for _, h := range c.Agent.Hooks.TurnEnd {
-		if h == nil {
-			continue
-		}
-		if d := c.runHook("OnTurnEnd", func() Decision { return h(c) }); d.Kind != KindNext {
-			return d
-		}
-	}
-	return Next()
-}
-
-func (c *Context) fireShouldStop() Decision {
-	for _, h := range c.Agent.Hooks.ShouldStop {
-		if h == nil {
-			continue
-		}
-		if d := c.runHook("OnShouldStop", func() Decision { return h(c) }); d.Kind != KindNext {
-			return d
-		}
-	}
-	return Next()
-}
-
-func (c *Context) fireMaxTurns() Decision {
-	for _, h := range c.Agent.Hooks.MaxTurns {
-		if h == nil {
-			continue
-		}
-		if d := c.runHook("OnMaxTurns", func() Decision { return h(c) }); d.Kind != KindNext {
-			return d
-		}
-	}
-	return Next()
-}
-
-func (c *Context) fireError(err error) Decision {
-	for _, h := range c.Agent.Hooks.Error {
-		if h == nil {
-			continue
-		}
-		if d := c.runHook("OnError", func() Decision { return h(c, err) }); d.Kind != KindNext {
-			return d
-		}
-	}
-	return Next()
-}
-
-func (c *Context) fireRunEnd(reason StopReason) {
-	for _, h := range c.Agent.Hooks.RunEnd {
-		if h == nil {
-			continue
-		}
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					err := fmt.Errorf("hook %T.OnRunEnd panicked: %v", h, r)
-					c.Agent.emitEvent(c, Event{Type: EvError, Data: ErrorEvent{Stage: "hook", Err: err}})
-				}
-			}()
-			h(c, reason)
-		}()
-	}
-}
-
-func (c *Context) result(reason StopReason) *RunResult {
-	msgs := c.Agent.Messages()
-	return &RunResult{
-		Messages:   msgs,
-		Final:      lastAssistant(msgs),
-		StopTool:   c.StopTool,
-		Turns:      c.Turn,
-		Usage:      c.usage,
-		StopReason: reason,
-	}
+// settle 收尾：把本轮结论与最终回答固定在会话上，并累计 Runs。
+// 随后由 snapshot 兑换成对外返回的 RunResult。
+func settle(c *Context, reason StopReason) {
+	c.mu.Lock()
+	c.Runs++
+	c.StopReason = reason
+	c.Final = lastAssistant(c.runAdded)
+	c.mu.Unlock()
 }
 
 func lastAssistant(msgs []*Message) *Message {
@@ -473,9 +542,6 @@ func lastAssistant(msgs []*Message) *Message {
 		if msgs[i].Role == RoleAssistant {
 			return msgs[i]
 		}
-	}
-	if len(msgs) > 0 {
-		return msgs[len(msgs)-1]
 	}
 	return nil
 }

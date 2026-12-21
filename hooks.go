@@ -9,46 +9,31 @@ type Kind int
 
 const (
 	KindNext Kind = iota
-	KindSkip
 	KindStop
-	KindRedo
 	KindFail
 )
 
 type Decision struct {
-	Kind   Kind
-	Msg    *Message
-	Err    error
-	Reason string
-}
-
-func (d Decision) stops() bool {
-	return d.Kind == KindStop || d.Kind == KindFail
+	Kind Kind
+	Msg  *Message
+	Err  error
 }
 
 func Next() Decision {
 	return Decision{Kind: KindNext}
 }
 
-func SkipWith(m *Message) Decision {
-	return Decision{Kind: KindSkip, Msg: m}
-}
-
-func SkipText(s string) Decision {
-	return Decision{Kind: KindSkip, Msg: UserMessage(s)}
-}
-
 func Stop(msg *Message) Decision {
 	return Decision{Kind: KindStop, Msg: msg}
-}
-
-func Redo() Decision {
-	return Decision{Kind: KindRedo}
 }
 
 func Fail(err error) Decision {
 	return Decision{Kind: KindFail, Err: err}
 }
+
+// StartHook 在会话创建时触发一次（NewContext 里），此后整个会话生命周期不再执行。
+// 静态的 system 内容（运行环境、技能清单……）放这里，避免每轮重复注入。
+type StartHook func(*Context)
 
 type RunStartHook func(*Context)
 
@@ -73,6 +58,7 @@ type ErrorHook func(*Context, error) Decision
 type RunEndHook func(*Context, StopReason)
 
 type Hooks struct {
+	Start      []StartHook
 	RunStart   []RunStartHook
 	TurnStart  []TurnStartHook
 	ModelStart []ModelStartHook
@@ -87,7 +73,7 @@ type Hooks struct {
 }
 
 func grow[T any](s []T, add ...T) []T {
-	return append(s[:len(s):len(s)], add...)
+	return append(s[:len(s):len(s)], add...) // 强制复制一层，避免写进共享的底层数组
 }
 
 func NewHooks(hooks ...any) Hooks {
@@ -117,6 +103,9 @@ func (h Hooks) useOne(p any) Hooks {
 		return h.merge(x)
 	case *Hooks:
 		return h.merge(*x)
+	case StartHook:
+		h.Start = grow(h.Start, x)
+		return h
 	case RunStartHook:
 		h.RunStart = grow(h.RunStart, x)
 		return h
@@ -153,6 +142,10 @@ func (h Hooks) useOne(p any) Hooks {
 	}
 
 	matched := false
+	if x, ok := p.(interface{ OnStart(*Context) }); ok {
+		h.Start = grow(h.Start, x.OnStart)
+		matched = true
+	}
 	if x, ok := p.(interface{ OnRunStart(*Context) }); ok {
 		h.RunStart = grow(h.RunStart, x.OnRunStart)
 		matched = true
@@ -216,6 +209,7 @@ func (h Hooks) useOne(p any) Hooks {
 }
 
 func (h Hooks) merge(other Hooks) Hooks {
+	h.Start = grow(h.Start, other.Start...)
 	h.RunStart = grow(h.RunStart, other.RunStart...)
 	h.TurnStart = grow(h.TurnStart, other.TurnStart...)
 	h.ModelStart = grow(h.ModelStart, other.ModelStart...)
@@ -227,6 +221,11 @@ func (h Hooks) merge(other Hooks) Hooks {
 	h.MaxTurns = grow(h.MaxTurns, other.MaxTurns...)
 	h.Error = grow(h.Error, other.Error...)
 	h.RunEnd = grow(h.RunEnd, other.RunEnd...)
+	return h
+}
+
+func (h Hooks) OnStart(fns ...StartHook) Hooks {
+	h.Start = grow(h.Start, fns...)
 	return h
 }
 
@@ -287,6 +286,7 @@ func (h Hooks) OnRunEnd(fns ...RunEndHook) Hooks {
 
 func (h Hooks) Clone() Hooks {
 	out := Hooks{}
+	out.Start = append([]StartHook(nil), h.Start...)
 	out.RunStart = append([]RunStartHook(nil), h.RunStart...)
 	out.TurnStart = append([]TurnStartHook(nil), h.TurnStart...)
 	out.ModelStart = append([]ModelStartHook(nil), h.ModelStart...)
@@ -302,7 +302,7 @@ func (h Hooks) Clone() Hooks {
 }
 
 func (h Hooks) Count() int {
-	return len(h.RunStart) + len(h.TurnStart) + len(h.ModelStart) + len(h.ModelEnd) +
+	return len(h.Start) + len(h.RunStart) + len(h.TurnStart) + len(h.ModelStart) + len(h.ModelEnd) +
 		len(h.ToolStart) + len(h.ToolEnd) + len(h.TurnEnd) + len(h.ShouldStop) +
 		len(h.MaxTurns) + len(h.Error) + len(h.RunEnd)
 }

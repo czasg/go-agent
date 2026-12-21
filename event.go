@@ -3,7 +3,6 @@ package ga
 import (
 	"context"
 	"encoding/json"
-	"sync/atomic"
 	"time"
 )
 
@@ -17,7 +16,6 @@ const (
 	EvThinkingDelta EventType = "thinking_delta"
 	EvToolDelta     EventType = "tool_delta"
 	EvModelEnd      EventType = "model_end"
-	EvMessage       EventType = "message"
 	EvToolStart     EventType = "tool_start"
 	EvToolEnd       EventType = "tool_end"
 	EvTurnEnd       EventType = "turn_end"
@@ -26,15 +24,7 @@ const (
 	EvRunEnd        EventType = "run_end"
 )
 
-const (
-	OpAdd     = "add"
-	OpReplace = "replace"
-	OpRemove  = "remove"
-	OpReset   = "reset"
-)
-
 type Event struct {
-	Seq  int64
 	Time time.Time
 	Dur  time.Duration
 	Type EventType
@@ -63,16 +53,20 @@ type RunEndEvent struct {
 }
 
 type TurnEvent struct {
-	Turn  int
-	Usage Usage
+	Turn     int
+	Usage    Usage
+	Messages []*Message
 }
 
-type ModelEvent struct {
+type ModelStartEvent struct {
 	MsgCount  int
 	ToolCount int
-	System    string
-	Message   *Message
-	Usage     Usage
+}
+
+type ModelEndEvent struct {
+	Message      *Message
+	Usage        Usage
+	FinishReason string
 }
 
 type DeltaEvent struct {
@@ -82,14 +76,8 @@ type DeltaEvent struct {
 type ToolDeltaEvent struct {
 	CallID    string
 	Name      string
+	Index     int
 	ArgsChunk string
-}
-
-type MessageEvent struct {
-	Op       string
-	Index    int
-	Message  *Message
-	Messages []*Message
 }
 
 type ToolEvent struct {
@@ -102,9 +90,9 @@ type ToolEvent struct {
 }
 
 type HookEvent struct {
-	Name   string
-	Kind   string
-	Reason string
+	Name string
+	Kind string
+	Msg  *Message
 }
 
 type ErrorEvent struct {
@@ -112,36 +100,7 @@ type ErrorEvent struct {
 	Err   error
 }
 
-type Emitter interface {
-	Emit(Event)
-}
-
-type EmitterFunc func(Event)
-
-func (f EmitterFunc) Emit(e Event) {
-	if f != nil {
-		f(e)
-	}
-}
-
-func Redacting(inner Emitter, fn func(*Event)) Emitter {
-	return EmitterFunc(func(e Event) {
-		if fn != nil {
-			fn(&e)
-		}
-		if inner != nil {
-			inner.Emit(e)
-		}
-	})
-}
-
-type seqCounter struct {
-	n atomic.Int64
-}
-
-func (s *seqCounter) next() int64 {
-	return s.n.Add(1)
-}
+type Emitter func(Event)
 
 type traceKey struct{}
 
@@ -161,15 +120,9 @@ func TraceIDFrom(ctx context.Context) string {
 
 func kindName(k Kind) string {
 	switch k {
-	case KindSkip:
-		return "skip"
 	case KindStop:
 		return "stop"
-	case KindRedo:
-		return "redo"
-	case KindFail:
-		return "fail"
 	default:
-		return "next"
+		return "fail"
 	}
 }

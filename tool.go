@@ -7,33 +7,28 @@ import (
 	"sync"
 )
 
-type ToolHandler func(c *Context, args json.RawMessage) *ToolResult
+type ToolHandler func(c *Context, call *ToolCall) *ToolResult
 
-type ToolHandlerMiddleware func(next ToolHandler) ToolHandler
+type ToolHandlerMiddleware func(next ToolHandler, t *Tool) ToolHandler
 
 type Tool struct {
 	Name        string
 	Description string
 	Params      map[string]any
 	Handler     ToolHandler
-	Serial      bool
 
-	lock *sync.Mutex
+	// SerialKey 是并发分组键：同一轮工具调用里，相同 SerialKey 的调用归为一组，组内串行、组间并行。
+	SerialKey string
 }
 
-func UseTools(tools []*Tool, mws ...ToolHandlerMiddleware) []*Tool {
-	out := make([]*Tool, 0, len(tools))
-	for _, t := range tools {
-		out = append(out, t.Use(mws...))
+func wrapToolHandler(h ToolHandler, mws []ToolHandlerMiddleware, t *Tool) ToolHandler {
+	for i := len(mws) - 1; i >= 0; i-- {
+		if mws[i] == nil {
+			continue
+		}
+		h = mws[i](h, t)
 	}
-	return out
-}
-
-func (t *Tool) mutex() *sync.Mutex {
-	if t.lock == nil {
-		t.lock = &sync.Mutex{}
-	}
-	return t.lock
+	return h
 }
 
 func (t *Tool) Wrap(handler ToolHandler) *Tool {
@@ -42,7 +37,6 @@ func (t *Tool) Wrap(handler ToolHandler) *Tool {
 	}
 	out := *t
 	out.Handler = handler
-	out.lock = nil
 	return &out
 }
 
@@ -50,16 +44,10 @@ func (t *Tool) Use(mws ...ToolHandlerMiddleware) *Tool {
 	if t == nil {
 		return nil
 	}
-	next := t.Handler
-	for i := len(mws) - 1; i >= 0; i-- {
-		if mws[i] == nil {
-			continue
-		}
-		next = mws[i](next)
-	}
-	return t.Wrap(next)
+	return t.Wrap(wrapToolHandler(t.Handler, mws, t))
 }
 
+// 业务错误走 IsError 回给模型自纠；框架级失败直接终止 run。
 type ToolResult struct {
 	Content      string
 	MultiContent []Part
@@ -157,11 +145,66 @@ type ToolSpec struct {
 }
 
 type ToolBox struct {
-	mu    sync.RWMutex
-	tools map[string]*Tool
-	order []string
-	allow map[string]struct{}
-	deny  map[string]struct{}
+	mu      sync.RWMutex
+	tools   map[string]*Tool
+	order   []string
+	rules   []mwRule
+	allow   map[string]struct{}
+	deny    map[string]struct{}
+	wrapped map[string]ToolHandler
+	dirty   bool
+}
+
+// freeze 装配中间件链，仅在工具/规则变化后重建（工厂有状态，不能重复调用）。
+func (b *ToolBox) freeze() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.wrapped != nil && !b.dirty {
+		return
+	}
+	b.wrapAll()
+	b.dirty = false
+}
+
+// wrapAll 把中间件装配到每个工具上，只在工具或规则变化时跑一次。
+func (b *ToolBox) wrapAll() {
+	b.wrapped = make(map[string]ToolHandler, len(b.tools))
+	for name, t := range b.tools {
+		var mws []ToolHandlerMiddleware
+		for _, r := range b.rules {
+			if r.match(t) {
+				mws = append(mws, r.mws...)
+			}
+		}
+		b.wrapped[name] = wrapToolHandler(t.Handler, mws, t)
+	}
+}
+
+type mwRule struct {
+	mws   []ToolHandlerMiddleware
+	names map[string]struct{}
+}
+
+func (r mwRule) match(t *Tool) bool {
+	if r.names == nil {
+		return true
+	}
+	_, ok := r.names[t.Name]
+	return ok
+}
+
+func nameSet(names []string) map[string]struct{} {
+	if len(names) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		set[n] = struct{}{}
+	}
+	return set
 }
 
 func NewToolBox(tools ...*Tool) *ToolBox {
@@ -174,6 +217,15 @@ func NewToolBox(tools ...*Tool) *ToolBox {
 	return b
 }
 
+// serialKey 返回工具的串行分组键；没有 SerialKey 的工具自成一组（空串不与其他组混淆）。
+func (b *ToolBox) serialKey(name string) string {
+	t, ok := b.Get(name)
+	if !ok {
+		return name
+	}
+	return t.SerialKey
+}
+
 func (b *ToolBox) Add(tools ...*Tool) {
 	if b == nil {
 		return
@@ -184,14 +236,59 @@ func (b *ToolBox) Add(tools ...*Tool) {
 		if t == nil || t.Name == "" {
 			continue
 		}
-		if t.Serial && t.lock == nil {
-			t.lock = &sync.Mutex{}
-		}
 		if _, ok := b.tools[t.Name]; !ok {
 			b.order = append(b.order, t.Name)
 		}
 		b.tools[t.Name] = t
 	}
+	b.dirty = true
+}
+
+func (b *ToolBox) compose(t *Tool) ToolHandler {
+	if t == nil {
+		return nil
+	}
+	b.freeze()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.wrapped[t.Name]
+}
+
+func (b *ToolBox) Use(mws ...ToolHandlerMiddleware) *ToolBox {
+	return b.UseFor(nil, mws...)
+}
+
+func (b *ToolBox) UseFor(names []string, mws ...ToolHandlerMiddleware) *ToolBox {
+	if b == nil {
+		return b
+	}
+	var kept []ToolHandlerMiddleware
+	for _, mw := range mws {
+		if mw != nil {
+			kept = append(kept, mw)
+		}
+	}
+	if len(kept) == 0 {
+		return b
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rules = append(b.rules, mwRule{mws: kept, names: nameSet(names)})
+	b.dirty = true
+	return b
+}
+
+func (b *ToolBox) Middlewares() []ToolHandlerMiddleware {
+	if b == nil {
+		return nil
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	var out []ToolHandlerMiddleware
+	for _, r := range b.rules {
+		out = append(out, r.mws...)
+	}
+	return out
 }
 
 func (b *ToolBox) Remove(names ...string) {
@@ -212,6 +309,7 @@ func (b *ToolBox) Remove(names ...string) {
 			}
 		}
 	}
+	b.dirty = true
 }
 
 func (b *ToolBox) Replace(t *Tool) {
@@ -224,6 +322,7 @@ func (b *ToolBox) Replace(t *Tool) {
 		b.order = append(b.order, t.Name)
 	}
 	b.tools[t.Name] = t
+	b.dirty = true
 }
 
 func (b *ToolBox) Get(name string) (*Tool, bool) {
@@ -267,6 +366,7 @@ func (b *ToolBox) Clone() *ToolBox {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	out := NewToolBox()
+	out.rules = append([]mwRule(nil), b.rules...)
 	for _, n := range b.order {
 		if t, ok := b.tools[n]; ok {
 			cp := *t
@@ -344,15 +444,20 @@ func (b *ToolBox) Reset() {
 	b.deny = map[string]struct{}{}
 }
 
+func (b *ToolBox) allowedLocked(name string) bool {
+	if len(b.allow) > 0 {
+		if _, ok := b.allow[name]; !ok {
+			return false
+		}
+	}
+	_, denied := b.deny[name]
+	return !denied
+}
+
 func (b *ToolBox) visibleLocked() []*Tool {
 	out := make([]*Tool, 0, len(b.order))
 	for _, n := range b.order {
-		if len(b.allow) > 0 {
-			if _, ok := b.allow[n]; !ok {
-				continue
-			}
-		}
-		if _, ok := b.deny[n]; ok {
+		if !b.allowedLocked(n) {
 			continue
 		}
 		if t, ok := b.tools[n]; ok {
@@ -360,6 +465,18 @@ func (b *ToolBox) visibleLocked() []*Tool {
 		}
 	}
 	return out
+}
+
+func (b *ToolBox) Allowed(name string) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if _, ok := b.tools[name]; !ok {
+		return false
+	}
+	return b.allowedLocked(name)
 }
 
 func (b *ToolBox) Visible() []*Tool {
@@ -414,19 +531,18 @@ func (b *ToolBox) EnableMatching(q string) []string {
 	return hits
 }
 
-func safeCall(t *Tool, c *Context, args json.RawMessage) (res *ToolResult, err error) {
+func safeCall(name string, h ToolHandler, c *Context, call *ToolCall) (res *ToolResult, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			res = nil
-			err = &ToolPanic{Tool: t.Name, Value: r}
+			err = &ToolPanic{Tool: name, Value: r}
 		}
 	}()
-	if len(args) == 0 {
-		args = json.RawMessage("{}")
-	}
-	return t.Handler(c, args), nil
+	return h(c, call), nil
 }
 
+// panic 在 Go 里意味着工具自身失控，结果不可信，不能降级成 IsError 交给 LLM；
+// 这里只负责拦住它不穿透 goroutine，由上层转成 StopError 终止整个 run。
 type ToolPanic struct {
 	Tool  string
 	Value any

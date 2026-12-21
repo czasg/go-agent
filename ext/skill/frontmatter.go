@@ -163,12 +163,26 @@ func cutKV(line string) (string, string, bool) {
 func unquote(s string) string {
 	if len(s) >= 2 && s[0] == s[len(s)-1] && (s[0] == '"' || s[0] == '\'') {
 		inner := s[1 : len(s)-1]
-		if s[0] == '"' {
-			inner = strings.ReplaceAll(inner, `\"`, `"`)
-			inner = strings.ReplaceAll(inner, `\n`, "\n")
-			inner = strings.ReplaceAll(inner, `\\`, `\`)
+		if s[0] != '"' {
+			return inner
 		}
-		return inner
+		var b strings.Builder
+		for i := 0; i < len(inner); i++ {
+			if inner[i] != '\\' || i+1 >= len(inner) {
+				b.WriteByte(inner[i])
+				continue
+			}
+			i++
+			switch inner[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			default:
+				b.WriteByte(inner[i])
+			}
+		}
+		return b.String()
 	}
 	return s
 }

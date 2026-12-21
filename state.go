@@ -1,108 +1,70 @@
 package ga
 
-import (
-	"reflect"
-	"time"
-)
-
-func cloneState(src map[string]any) map[string]any {
+func cloneState(src map[string]string) map[string]string {
 	if src == nil {
-		return map[string]any{}
+		return map[string]string{}
 	}
-	out := make(map[string]any, len(src))
-	seen := make(map[uintptr]reflect.Value)
+	out := make(map[string]string, len(src))
 	for k, v := range src {
-		out[k] = deepCopy(reflect.ValueOf(v), seen).Interface()
+		out[k] = v
 	}
 	return out
 }
 
-var timeTypeRef = reflect.TypeOf(time.Time{})
-
-func deepCopy(v reflect.Value, seen map[uintptr]reflect.Value) reflect.Value {
-	if !v.IsValid() {
-		return v
+// SetState 是会话级键值存储：随 Context 走，不同会话互不干扰。
+func (c *Context) SetState(k, v string) {
+	if c == nil || k == "" {
+		return
 	}
-	switch v.Kind() {
-	case reflect.Interface:
-		if v.IsNil() {
-			return reflect.Zero(v.Type())
-		}
-		out := reflect.New(v.Type()).Elem()
-		out.Set(deepCopy(v.Elem(), seen))
-		return out
-
-	case reflect.Ptr:
-		if v.IsNil() {
-			return reflect.Zero(v.Type())
-		}
-		key := v.Pointer()
-		if got, ok := seen[key]; ok {
-			return got
-		}
-		out := reflect.New(v.Type().Elem())
-		seen[key] = out
-		out.Elem().Set(deepCopy(v.Elem(), seen))
-		return out
-
-	case reflect.Map:
-		if v.IsNil() {
-			return reflect.Zero(v.Type())
-		}
-		key := v.Pointer()
-		if got, ok := seen[key]; ok {
-			return got
-		}
-		out := reflect.MakeMapWithSize(v.Type(), v.Len())
-		seen[key] = out
-		iter := v.MapRange()
-		for iter.Next() {
-			out.SetMapIndex(deepCopy(iter.Key(), seen), deepCopy(iter.Value(), seen))
-		}
-		return out
-
-	case reflect.Slice:
-		if v.IsNil() {
-			return reflect.Zero(v.Type())
-		}
-		key := v.Pointer()
-		if key != 0 {
-			if got, ok := seen[key]; ok {
-				return got
-			}
-		}
-		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
-		if key != 0 {
-			seen[key] = out
-		}
-		for i := 0; i < v.Len(); i++ {
-			out.Index(i).Set(deepCopy(v.Index(i), seen))
-		}
-		return out
-
-	case reflect.Array:
-		out := reflect.New(v.Type()).Elem()
-		for i := 0; i < v.Len(); i++ {
-			out.Index(i).Set(deepCopy(v.Index(i), seen))
-		}
-		return out
-
-	case reflect.Struct:
-		out := reflect.New(v.Type()).Elem()
-		out.Set(v)
-		if v.Type() == timeTypeRef {
-			return out
-		}
-		t := v.Type()
-		for i := 0; i < v.NumField(); i++ {
-			if !t.Field(i).IsExported() || !out.Field(i).CanSet() {
-				continue
-			}
-			out.Field(i).Set(deepCopy(v.Field(i), seen))
-		}
-		return out
-
-	default:
-		return v
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v == "" {
+		delete(c.data, k)
+		return
 	}
+	if c.data == nil {
+		c.data = map[string]string{}
+	}
+	c.data[k] = v
+}
+
+func (c *Context) State(k string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.data[k]
+	return v, ok
+}
+
+func (c *Context) StateKeys() []string {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, 0, len(c.data))
+	for k := range c.data {
+		out = append(out, k)
+	}
+	return out
+}
+
+func (c *Context) ClearState() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.data = map[string]string{}
+	c.mu.Unlock()
+}
+
+func (c *Context) stateSnapshot() map[string]string {
+	if c == nil {
+		return map[string]string{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return cloneState(c.data)
 }

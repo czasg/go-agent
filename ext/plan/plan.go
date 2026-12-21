@@ -1,7 +1,12 @@
 package plan
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,6 +20,7 @@ const (
 
 	defaultToolName = "plan"
 	stateKey        = "plan"
+	planFile        = "plan.json"
 	maxSteps        = 20
 )
 
@@ -93,6 +99,13 @@ func mark(status string) string {
 	return "[ ]"
 }
 
+type Decision struct {
+	Approved bool
+	Reason   string
+}
+
+type Confirm func(ctx context.Context, plan Plan) (Decision, error)
+
 type Option func(*Planner)
 
 func WithPrompt(prompt string) Option {
@@ -111,12 +124,50 @@ func WithToolName(name string) Option {
 	}
 }
 
+func WithConfirm(fn Confirm) Option {
+	return func(p *Planner) {
+		p.confirm = fn
+	}
+}
+
+// WithDir 指定会话目录，计划落到 <dir>/plan.json。不传则只存在内存 state 里。
+func WithDir(dir string) Option {
+	return func(p *Planner) {
+		if dir = strings.TrimSpace(dir); dir != "" {
+			p.dir = dir
+		}
+	}
+}
+
 type Planner struct {
 	toolName string
 	prompt   string
+	confirm  Confirm
+	dir      string
 	tool     *ga.Tool
 }
 
+// New 创建规划插件：一个 plan 工具加一段规划模式 prompt。
+//
+//	p := plan.New()
+//	a := ga.New(ga.WithModel(m), p.Options()...)
+//
+// 提交计划不会中断本轮：首次提交直接生效并继续执行；传 WithConfirm 就在同轮问一次，
+// 通过则继续、拒绝则只把拒绝原因回给模型（计划不生效，本轮照常往下走）：
+//
+//	plan.New(plan.WithConfirm(func(ctx context.Context, p plan.Plan) (plan.Decision, error) {
+//		return plan.Decision{Approved: askUser(p), Reason: "方案要先补测试"}, nil
+//	}))
+//
+// 计划默认存在会话 state 里，每次提交全量覆盖，所有步骤 completed 后自动清除；
+// 每轮以 ScopeCall 注入，子 agent（Depth>0）自动隐藏该工具。Current / Apply / Clear
+// 供程序侧直接读写计划，不经过模型。
+//
+// 会话 state 随 Context 结束而失效；需要跨会话保留时传 WithDir 把计划落到 <dir>/plan.json：
+//
+//	p := plan.New(plan.WithDir(sessionDir))
+//
+// 读取顺序是内存 state → 文件，文件缺失或损坏就当没有计划；写入走临时文件 + rename。
 func New(opts ...Option) *Planner {
 	p := &Planner{toolName: defaultToolName}
 	for _, o := range opts {
@@ -125,10 +176,10 @@ func New(opts ...Option) *Planner {
 		}
 	}
 	if p.prompt == "" {
-		p.prompt = defaultPrompt(p.toolName)
+		p.prompt = defaultPrompt(p.toolName, p.confirm != nil)
 	}
-	p.tool = ga.NewTool(p.toolName, description(), p.execute)
-	p.tool.Serial = true
+	p.tool = ga.NewTool(p.toolName, description(p.confirm != nil), p.execute)
+	p.tool.SerialKey = p.toolName
 	return p
 }
 
@@ -143,53 +194,51 @@ func (p *Planner) Options() []ga.Option {
 	}
 }
 
-func (p *Planner) Install(a *ga.Agent) {
-	if a == nil {
-		return
-	}
-	a.Tools.Add(p.tool)
-	a.BindHooks(p)
+func (p *Planner) Current(c *ga.Context) (Plan, bool, error) {
+	return p.load(c)
 }
 
-func (p *Planner) Current(a *ga.Agent) (Plan, bool) {
-	if a == nil {
-		return Plan{}, false
-	}
-	return load(&ga.Context{Agent: a})
+func (p *Planner) Clear(c *ga.Context) error {
+	return p.save(c, Plan{})
 }
 
-func (p *Planner) Clear(a *ga.Agent) {
-	if a == nil {
-		return
-	}
-	(&ga.Context{Agent: a}).SetState(stateKey, nil)
-}
-
-func (p *Planner) Apply(a *ga.Agent, goal string, steps []Step) (string, error) {
-	if a == nil {
-		return "", fmt.Errorf("缺少 agent")
+func (p *Planner) Apply(c *ga.Context, goal string, steps []Step) (string, error) {
+	if c == nil {
+		return "", fmt.Errorf("缺少 Context")
 	}
 	next, err := build(goal, steps, Plan{})
 	if err != nil {
 		return "", err
 	}
-	c := &ga.Context{Agent: a}
 	if next.Done() {
-		save(c, Plan{})
+		if err := p.save(c, Plan{}); err != nil {
+			return "", err
+		}
 		return "全部步骤已完成，计划已清除，规划模式结束。目标：" + next.Goal, nil
 	}
-	save(c, next)
+	if err := p.save(c, next); err != nil {
+		return "", err
+	}
 	return next.String(), nil
 }
 
-func (p *Planner) OnRunStart(c *ga.Context) {
+func (p *Planner) OnStart(c *ga.Context) {
+	if c.Depth > 0 {
+		return
+	}
 	if p.prompt != "" {
 		c.SetSystemSection("plan", p.prompt)
 	}
 }
 
 func (p *Planner) OnModelStart(c *ga.Context, req *ga.ModelRequest) ga.Decision {
-	if cur, ok := load(c); ok {
+	if c.Depth > 0 {
+		req.Tools = withoutTool(req.Tools, p.toolName)
+		return ga.Next()
+	}
+	if cur, ok, err := p.load(c); err != nil {
+		return ga.Fail(err)
+	} else if ok {
 		c.Inject(ga.UserMessage(cur.block()), ga.ScopeCall)
 	}
 	return ga.Next()
@@ -200,15 +249,33 @@ type args struct {
 	Steps []Step `json:"steps" desc:"完整步骤列表，每次全量覆盖，1-20 个"`
 }
 
+func withoutTool(specs []ga.ToolSpec, name string) []ga.ToolSpec {
+	out := make([]ga.ToolSpec, 0, len(specs))
+	for _, s := range specs {
+		if s.Name != name {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func (p *Planner) execute(c *ga.Context, in args) *ga.ToolResult {
-	prev, had := load(c)
+	if c.Depth > 0 {
+		return ga.Result("子任务里不需要提交计划，直接干活即可。").AsErr()
+	}
+	prev, had, err := p.load(c)
+	if err != nil {
+		return ga.Err(err)
+	}
 	next, err := build(in.Goal, in.Steps, prev)
 	if err != nil {
 		return ga.Err(err)
 	}
 
 	if next.Done() {
-		save(c, Plan{})
+		if err := p.save(c, Plan{}); err != nil {
+			return ga.Err(err)
+		}
 		return ga.Result("全部步骤已完成，计划已清除，规划模式结束。目标：" + next.Goal)
 	}
 
@@ -221,12 +288,33 @@ func (p *Planner) execute(c *ga.Context, in args) *ga.ToolResult {
 		return ga.Result(out + "。继续推进，不要重复提交计划。")
 	}
 
-	save(c, next)
-
 	if !had {
-		return ga.Result("计划已提交，等待用户确认。\n\n" + next.String()).AsStop()
+		if p.confirm == nil {
+			if err := p.save(c, next); err != nil {
+				return ga.Err(err)
+			}
+			return ga.Result("计划已提交，开始执行。\n\n" + next.String())
+		}
+		d, err := p.confirm(c.RunContext(), next)
+		if err != nil {
+			return ga.Err(err)
+		}
+		if !d.Approved {
+			reason := d.Reason
+			if reason == "" {
+				reason = "用户未确认该计划"
+			}
+			return ga.Result(reason + "，计划未生效，请调整后重新提交或直接开工。\n\n" + next.String())
+		}
+		if err := p.save(c, next); err != nil {
+			return ga.Err(err)
+		}
+		return ga.Result("计划已确认，开始执行。\n\n" + next.String())
 	}
 
+	if err := p.save(c, next); err != nil {
+		return ga.Err(err)
+	}
 	done, total := next.Progress()
 	out := fmt.Sprintf("计划已更新：%d/%d 完成", done, total)
 	if active, ok := next.Active(); ok {
@@ -296,36 +384,114 @@ func normalizeSteps(in []Step) ([]Step, error) {
 	return out, nil
 }
 
-func save(c *ga.Context, p Plan) {
-	c.SetState(stateKey, p)
+func (p *Planner) path() string {
+	if p.dir == "" {
+		return ""
+	}
+	return filepath.Join(p.dir, planFile)
 }
 
-func load(c *ga.Context) (Plan, bool) {
-	v, ok := c.GetState(stateKey)
+func (p *Planner) save(c *ga.Context, plan Plan) error {
+	if c == nil {
+		return nil
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		return err
+	}
+	c.SetState(stateKey, string(raw))
+	path := p.path()
+	if path == "" {
+		return nil
+	}
+	if len(plan.Steps) == 0 {
+		return os.Remove(path)
+	}
+	return writeFile(path, plan)
+}
+
+func (p *Planner) load(c *ga.Context) (Plan, bool, error) {
+	if c != nil {
+		if plan, ok := ga.GetState[Plan](c, stateKey); ok && len(plan.Steps) > 0 {
+			return plan, true, nil
+		}
+	}
+	path := p.path()
+	if path == "" {
+		return Plan{}, false, nil
+	}
+	plan, ok, err := readFile(path)
+	if err != nil {
+		return Plan{}, false, err
+	}
 	if !ok {
-		return Plan{}, false
+		return Plan{}, false, nil
 	}
-	p, ok := v.(Plan)
-	if !ok || len(p.Steps) == 0 {
-		return Plan{}, false
+	if c != nil {
+		if raw, err := json.Marshal(plan); err == nil {
+			c.SetState(stateKey, string(raw))
+		}
 	}
-	return p, true
+	return plan, true, nil
 }
 
-func description() string {
+func writeFile(path string, plan Plan) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(plan, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// readFile 只有文件不存在或内容为空才算“没有计划”；权限、磁盘、JSON 损坏都要报错，
+// 否则上层会把读失败当成空计划重新提交，默默覆盖掉原有的。
+func readFile(path string) (Plan, bool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Plan{}, false, nil
+		}
+		return Plan{}, false, err
+	}
+	var plan Plan
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		return Plan{}, false, fmt.Errorf("解析 %s 失败: %w", path, err)
+	}
+	if len(plan.Steps) == 0 {
+		return Plan{}, false, nil
+	}
+	return plan, true, nil
+}
+
+func description(confirm bool) string {
+	first := "提交计划不会打断执行，首次提交直接生效；之后再次提交用于更新进度（中途根据新情况整体重规划也走这条）。"
+	if confirm {
+		first = "首次提交计划时由用户同轮确认：确认了继续执行，拒绝则计划不生效、本轮照常往下走；之后再次提交直接生效。"
+	}
 	return "维护当前任务的结构化计划，用于规划模式。" +
-		"首次提交计划时本轮会暂停，把计划交给用户确认；之后再次提交直接生效（中途根据新情况整体重规划也走这条），不打断执行。" +
+		first +
 		"steps 每次全量覆盖，1-20 个，status 取 pending / in_progress / completed，同一时间只保留一个 in_progress；" +
 		"全部 completed 后计划自动清除。" +
 		"三步以上、或用户给出多个需求时使用，简单任务直接执行。"
 }
 
-func defaultPrompt(name string) string {
+func defaultPrompt(name string, confirm bool) string {
+	first := "提交即生效，不打断执行。"
+	if confirm {
+		first = "首次提交会在那一步等用户确认：通过就继续，被拒则计划不生效、本轮照常往下走。"
+	}
 	return fmt.Sprintf(`# 规划模式
-三步以上的复杂任务，先用 %s 提交计划，首次提交会停下等用户确认，确认后再动手。
-- 提交计划：%s(goal="...", steps=[...])，只有第一次会停，之后提交直接生效
+三步以上的复杂任务，先用 %s 提交计划，%s
+- 提交计划：%s(goal="...", steps=[...])
 - 推进进度：%s(steps=[...]) 全量覆盖，不会打断
 - 中途根据新情况需要整体重规划时，直接再提交一次即可
 - 同一时间只保留一步 in_progress；全部步骤 completed 后计划自动清除
-- 一两步的小事直接做，不建计划`, name, name, name)
+- 一两步的小事直接做，不建计划`, name, first, name, name)
 }

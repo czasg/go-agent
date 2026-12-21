@@ -16,8 +16,9 @@ func NewTool[A any](name, desc string, fn func(*Context, A) *ToolResult) *Tool {
 		Name:        name,
 		Description: desc,
 		Params:      SchemaOf[A](),
-		Handler: func(c *Context, raw json.RawMessage) *ToolResult {
+		Handler: func(c *Context, call *ToolCall) *ToolResult {
 			var in A
+			raw := call.Arguments
 			if len(raw) > 0 && string(raw) != "null" {
 				if err := json.Unmarshal(raw, &in); err != nil {
 					return Err(fmt.Errorf("invalid arguments: %w", err))
@@ -33,21 +34,19 @@ func NewToolRaw(name, desc string, params map[string]any, fn func(*Context, json
 		Name:        name,
 		Description: desc,
 		Params:      params,
-		Handler: func(c *Context, args json.RawMessage) *ToolResult {
-			if len(args) == 0 {
-				args = json.RawMessage("{}")
-			}
-			return fn(c, args)
+		Handler: func(c *Context, call *ToolCall) *ToolResult {
+			return fn(c, call.Arguments)
 		},
 	}
 }
 
 func SchemaOf[T any]() map[string]any {
 	var zero T
-	return schemaFor(reflect.TypeOf(zero))
+	return schemaFor(reflect.TypeOf(zero), make(map[reflect.Type]bool))
 }
 
-func schemaFor(t reflect.Type) map[string]any {
+// schemaFor 沿当前展开路径记已展开的容器类型。递归类型（type Node struct{ Children []Node }）
+func schemaFor(t reflect.Type, seen map[reflect.Type]bool) map[string]any {
 	if t == nil {
 		return map[string]any{"type": "object"}
 	}
@@ -60,6 +59,13 @@ func schemaFor(t reflect.Type) map[string]any {
 			return map[string]any{"type": "string", "format": "date-time"}
 		}
 	}
+	if isComposite(t.Kind()) {
+		if seen[t] {
+			return map[string]any{}
+		}
+		seen[t] = true
+		defer delete(seen, t)
+	}
 	switch t.Kind() {
 	case reflect.String:
 		return map[string]any{"type": "string"}
@@ -71,18 +77,26 @@ func schemaFor(t reflect.Type) map[string]any {
 	case reflect.Float32, reflect.Float64:
 		return map[string]any{"type": "number"}
 	case reflect.Slice, reflect.Array:
-		return map[string]any{"type": "array", "items": schemaFor(t.Elem())}
+		return map[string]any{"type": "array", "items": schemaFor(t.Elem(), seen)}
 	case reflect.Map:
-		return map[string]any{"type": "object", "additionalProperties": schemaFor(t.Elem())}
+		return map[string]any{"type": "object", "additionalProperties": schemaFor(t.Elem(), seen)}
 	case reflect.Struct:
-		return structSchema(t)
+		return structSchema(t, seen)
 	case reflect.Interface:
 		return map[string]any{}
 	}
 	return map[string]any{}
 }
 
-func structSchema(t reflect.Type) map[string]any {
+func isComposite(k reflect.Kind) bool {
+	switch k {
+	case reflect.Slice, reflect.Array, reflect.Map, reflect.Struct:
+		return true
+	}
+	return false
+}
+
+func structSchema(t reflect.Type, seen map[reflect.Type]bool) map[string]any {
 	props := map[string]any{}
 	var required []string
 	for i := 0; i < t.NumField(); i++ {
@@ -97,7 +111,7 @@ func structSchema(t reflect.Type) map[string]any {
 		if name == "" {
 			name = strings.ToLower(f.Name)
 		}
-		ps := schemaFor(f.Type)
+		ps := schemaFor(f.Type, seen)
 		if d := f.Tag.Get("desc"); d != "" {
 			ps["description"] = d
 		}

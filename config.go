@@ -1,5 +1,10 @@
 package ga
 
+const (
+	defaultMaxTurns    = 128
+	defaultMaxParallel = 4
+)
+
 type Config struct {
 	MaxTurns    int
 	MaxParallel int
@@ -19,8 +24,8 @@ func WithDescription(d string) Option {
 	return func(a *Agent) { a.Description = d }
 }
 
-func WithSystem(s string) Option {
-	return func(a *Agent) { a.system = s }
+func WithInstruction(s string) Option {
+	return func(a *Agent) { a.instruction = s }
 }
 
 func WithTools(tools ...*Tool) Option {
@@ -45,28 +50,44 @@ func WithEmitter(e Emitter) Option {
 
 func WithConfig(c Config) Option {
 	return func(a *Agent) {
-		if c.MaxTurns != 0 {
+		if c.MaxTurns > 0 {
 			a.cfg.MaxTurns = c.MaxTurns
 		}
-		if c.MaxParallel != 0 {
+		if c.MaxParallel > 0 {
 			a.cfg.MaxParallel = c.MaxParallel
 		}
 	}
 }
 
 func WithMaxTurns(n int) Option {
-	return func(a *Agent) { a.cfg.MaxTurns = n }
+	return func(a *Agent) {
+		if n <= 0 {
+			a.cfg.MaxTurns = defaultMaxTurns
+			return
+		}
+		a.cfg.MaxTurns = n
+	}
 }
 
 func WithMaxParallel(n int) Option {
-	return func(a *Agent) { a.cfg.MaxParallel = n }
+	return func(a *Agent) {
+		if n <= 0 {
+			a.cfg.MaxParallel = defaultMaxParallel
+			return
+		}
+		a.cfg.MaxParallel = n
+	}
 }
 
-func WithState(k string, v any) Option {
+func WithState(k, v string) Option {
 	return func(a *Agent) {
-		if a.State == nil {
-			a.State = map[string]any{}
+		if a.initial == nil {
+			a.initial = map[string]string{}
 		}
-		a.State[k] = v
+		a.initial[k] = v
 	}
+}
+
+func WithHistory(msgs []*Message) Option {
+	return func(a *Agent) { a.appendSeed(msgs) }
 }

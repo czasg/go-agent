@@ -1,0 +1,1489 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>go-agent · 专注上下文管理的智能体引擎</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<style>
+:root{
+  --ink:#14171c;
+  --ink-2:#454c5a;
+  --ink-3:#7c8494;
+  --line:#e7e9ee;
+  --line-2:#eef0f4;
+  --bg:#ffffff;
+  --soft:#f6f7f9;
+  --soft-2:#f1f3f7;
+  --blue:#0aa9dc;
+  --purple:#7b4ff5;
+  --code-bg:#0d1117;
+  --radius:14px;
+  --max:1280px;
+  --mono:"JetBrains Mono","SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0;
+  background:var(--bg);
+  color:var(--ink);
+  font-family:"Inter","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+  font-size:15px;
+  line-height:1.75;
+  -webkit-font-smoothing:antialiased;
+}
+a{color:inherit;text-decoration:none}
+code,kbd{font-family:var(--mono)}
+
+.progress{position:fixed;top:0;left:0;height:2px;width:0;background:linear-gradient(90deg,var(--blue),var(--purple));z-index:60}
+
+.hero{position:relative;overflow:hidden;background:#0a0d12;color:#fff;padding:60px 24px 48px}
+.hero::before{
+  content:"";position:absolute;inset:0;
+  background:
+    radial-gradient(900px 420px at 12% -10%,rgba(10,169,220,.32),transparent 62%),
+    radial-gradient(820px 460px at 88% -6%,rgba(123,79,245,.30),transparent 64%);
+}
+.hero::after{
+  content:"";position:absolute;inset:0;opacity:.35;
+  background-image:linear-gradient(rgba(255,255,255,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.045) 1px,transparent 1px);
+  background-size:44px 44px;
+  mask-image:linear-gradient(to bottom,rgba(0,0,0,.9),transparent 78%);
+}
+.hero-inner{position:relative;z-index:1;max-width:var(--max);margin:0 auto}
+.brand{display:flex;align-items:center;gap:16px}
+.brand img{width:58px;height:58px;display:block}
+.brand h1{margin:0;font-size:34px;letter-spacing:-.02em;font-weight:700}
+.brand .ver{font-size:12px;color:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.18);border-radius:999px;padding:2px 9px;margin-left:2px;font-family:var(--mono)}
+.tagline{margin:18px 0 0;font-size:26px;font-weight:600;letter-spacing:-.01em;line-height:1.4}
+.tagline em{font-style:normal;color:#7cc8ff}
+@supports ((-webkit-background-clip:text) or (background-clip:text)){
+  .tagline em{background:linear-gradient(90deg,#56d4ff,#b39bff);-webkit-background-clip:text;background-clip:text;color:transparent}
+}
+.lede{max-width:760px;margin:14px 0 0;color:rgba(255,255,255,.72);font-size:15px;line-height:1.9}
+.lede b{color:#fff;font-weight:600}
+.badges{display:flex;flex-wrap:wrap;gap:8px;margin-top:22px}
+.badge{font-size:12px;color:rgba(255,255,255,.78);border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.05);border-radius:999px;padding:4px 11px}
+.badge i{display:inline-block;width:6px;height:6px;border-radius:50%;background:#3ddc97;margin-right:6px;vertical-align:1px}
+.gh{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:rgba(255,255,255,.8);border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);border-radius:999px;padding:3px 12px 3px 10px;margin-left:2px;transition:background .15s,color .15s,border-color .15s}
+.gh:hover{background:rgba(255,255,255,.14);color:#fff;border-color:rgba(255,255,255,.32)}
+.gh svg{width:14px;height:14px;fill:currentColor}
+
+.install{display:flex;align-items:center;gap:12px;margin-top:22px;width:100%;max-width:560px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);border-radius:10px;padding:10px 12px 10px 16px}
+.install code{flex:1 1 auto;min-width:0;font-size:13.5px;color:#dff4ff;overflow-x:auto;white-space:nowrap}
+.install code b{color:#6b7688;user-select:none;margin-right:8px}
+.install button{border:0;background:rgba(255,255,255,.12);color:#fff;font-size:12px;padding:5px 10px;border-radius:7px;cursor:pointer;white-space:nowrap}
+.install button:hover{background:rgba(255,255,255,.2)}
+
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:40px}
+.card{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.1);border-radius:12px;padding:16px 18px}
+.card h3{margin:0 0 6px;font-size:14px;font-weight:600;color:#fff;display:flex;align-items:center;gap:8px}
+.card h3 span{width:18px;height:18px;border-radius:5px;background:linear-gradient(135deg,var(--blue),var(--purple));display:inline-block;opacity:.9}
+.card p{margin:0;font-size:13px;line-height:1.75;color:rgba(255,255,255,.62)}
+
+.layout{max-width:var(--max);margin:0 auto;padding:40px 32px 120px;display:grid;grid-template-columns:232px minmax(0,1fr);gap:56px;align-items:start}
+.layout>*{min-width:0}
+.toc{position:sticky;top:0;align-self:start;max-height:100vh;overflow-y:auto;overflow-x:hidden;padding:24px 8px 32px 0;max-width:100%;mask-image:linear-gradient(to bottom,transparent,#000 14px,#000 calc(100% - 20px),transparent)}
+.toc::-webkit-scrollbar{width:6px}
+.toc::-webkit-scrollbar-thumb{background:#d8dbe2;border-radius:3px}
+.toc::-webkit-scrollbar-track{background:transparent}
+.toc-title{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3);font-weight:600;margin:0 0 12px 10px}
+.toc-group{margin-bottom:22px}
+.toc-group-title{font-size:11.5px;color:var(--ink-3);font-weight:600;padding:0 10px;margin-bottom:6px}
+.toc a{display:block;font-size:13.5px;color:var(--ink-2);padding:5px 10px;border-radius:7px;border-left:2px solid transparent;line-height:1.5}
+.toc a:hover{background:var(--soft);color:var(--ink)}
+.toc a.active{background:linear-gradient(90deg,rgba(10,169,220,.1),rgba(123,79,245,.06));color:var(--ink);border-left-color:var(--blue);font-weight:600}
+.toc a code{font-size:12.5px}
+
+.prose{min-width:0}
+.prose section{padding-top:8px;margin-bottom:64px}
+.prose h2{font-size:25px;letter-spacing:-.01em;margin:0 0 10px;font-weight:700;display:flex;align-items:center;gap:10px}
+.prose h2::before{content:"";width:4px;height:20px;border-radius:2px;background:linear-gradient(180deg,var(--blue),var(--purple));display:inline-block}
+.prose h3{font-size:16px;margin:30px 0 10px;font-weight:650}
+.prose p{margin:10px 0;color:var(--ink-2)}
+.prose p.note-line{margin-top:0}
+.prose ul,.prose ol{margin:10px 0;padding-left:22px;color:var(--ink-2)}
+.prose li{margin:5px 0}
+.prose strong{color:var(--ink);font-weight:650}
+.prose code.i{background:var(--soft-2);border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:12.5px;color:#3a4150;white-space:nowrap}
+
+.anchor-badge{font-size:11px;color:var(--ink-3);font-weight:500;opacity:0;transition:opacity .15s}
+h2:hover .anchor-badge{opacity:1}
+
+.code{position:relative;margin:16px 0;max-width:100%;border-radius:12px;overflow:hidden;background:var(--code-bg);border:1px solid #1a2029}
+.code-head{display:flex;align-items:center;justify-content:space-between;padding:7px 12px 7px 16px;background:#11161e;border-bottom:1px solid #1a2029}
+.code-head .lang{font-family:var(--mono);font-size:11px;color:#6b7688;letter-spacing:.08em}
+.code-head .copy{background:transparent;border:1px solid #232b37;color:#8b95a6;font-size:11.5px;padding:3px 9px;border-radius:6px;cursor:pointer}
+.code-head .copy:hover{color:#dfe6f1;border-color:#334052}
+pre{margin:0;padding:15px 18px;overflow-x:auto;max-width:100%;font-family:var(--mono);font-size:13px;line-height:1.72;color:#c9d4e3;tab-size:2}
+pre code{font-family:inherit}
+.k{color:#c792ea}
+.t{color:#7fdbca}
+.s{color:#ecc48d}
+.n{color:#f78c6c}
+.f{color:#82aaff}
+.c{color:#5d6a7d;font-style:italic}
+
+.callout{margin:18px 0;padding:12px 16px;border-radius:10px;background:var(--soft);border:1px solid var(--line);border-left:3px solid var(--blue);font-size:13.5px;color:var(--ink-2)}
+.callout b{color:var(--ink)}
+.callout.warn{border-left-color:#e8a33d}
+.callout.warn b{color:#8a5a12}
+
+table{width:100%;border-collapse:collapse;margin:0;font-size:13.5px}
+.table-wrap{overflow-x:auto;margin:16px 0;border:1px solid var(--line);border-radius:10px}
+.table-wrap table{min-width:420px}
+th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;color:var(--ink-3);font-weight:600;letter-spacing:.02em;background:var(--soft);white-space:nowrap}
+td code{font-size:12.5px;color:#2c3a4d}
+td:first-child{white-space:nowrap}
+tbody tr:hover{background:#fafbfc}
+
+.split{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.split>*{min-width:0}
+.split .code{margin:0}
+
+.footer{border-top:1px solid var(--line);padding:28px 32px 40px;color:var(--ink-3);font-size:12.5px;text-align:center}
+.footer a{color:var(--ink-2)}
+.footer a:hover{color:var(--blue)}
+
+@media (max-width:1180px){
+  .layout{gap:36px;padding:36px 24px 100px}
+}
+@media (max-width:860px){
+  .layout{grid-template-columns:minmax(0,1fr);gap:24px;padding:28px 20px 80px}
+  .toc{position:static;max-height:none;min-width:0;display:flex;gap:8px;overflow-x:auto;padding:0 0 8px;border-bottom:1px solid var(--line);margin-bottom:8px}
+  .toc-title,.toc-group-title{display:none}
+  .toc-group{display:flex;gap:6px;margin:0}
+  .toc a{white-space:nowrap;border-left:0;border-bottom:2px solid transparent;border-radius:6px}
+  .toc a.active{border-left-color:transparent;border-bottom-color:var(--blue)}
+  .cards{grid-template-columns:1fr}
+  .split{grid-template-columns:1fr}
+}
+@media (max-width:640px){
+  .tagline{font-size:21px}
+  .brand h1{font-size:27px}
+  .pre,.prose p,li{font-size:14.5px}
+  pre{font-size:12px}
+}
+</style>
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="hero">
+  <div class="hero-inner">
+    <div class="brand">
+      <img src="logo.svg" alt="go-agent">
+      <h1>go-agent</h1>
+      <span class="ver">MIT</span>
+      <a class="gh" href="https://github.com/czasg/go-agent" target="_blank" rel="noopener" title="在 GitHub 上查看源码">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A7.99 7.99 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        GitHub
+      </a>
+    </div>
+    <p class="tagline">专注<em>上下文管理</em>的智能体开发引擎</p>
+    <p class="lede">
+      ga 不替你决定上下文策略，而是把策略需要的能力做全：模型交互全流程的<b>时序事件</b>、11 个阶段的<b>钩子</b>、
+      可控的<b>消息管理</b>。观测、介入、改写都挂在事件、钩子、上下文这三处，剩下的交给上层 harness。
+    </p>
+    <div class="badges">
+      <span class="badge"><i></i>Go 1.24+</span>
+      <span class="badge">零依赖</span>
+      <span class="badge">流式输出</span>
+      <span class="badge">子智能体</span>
+    </div>
+    <div class="install">
+      <code><b>$</b>go get github.com/czasg/go-agent</code>
+      <button id="copy-install" type="button">复制</button>
+    </div>
+    <div class="cards">
+      <div class="card">
+        <h3><span></span>事件</h3>
+        <p>run / turn / model / tool 全链路时序，带 span、depth 与耗时。UI 流式渲染、日志回放、性能剖析共用一套。</p>
+      </div>
+      <div class="card">
+        <h3><span></span>钩子</h3>
+        <p>从 RunStart 到 RunEnd 共 11 个阶段，Next / Stop / Fail 三态裁决。不改引擎源码就能插入任何策略。</p>
+      </div>
+      <div class="card">
+        <h3><span></span>上下文</h3>
+        <p>临时消息、system section、历史指针替换。压缩、记忆、注入全部由上层组合，引擎不预设。</p>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="layout">
+  <nav class="toc" id="toc">
+    <div class="toc-title">目录</div>
+    <div class="toc-group">
+      <div class="toc-group-title">开始</div>
+      <a href="#quickstart">快速开始</a>
+    </div>
+    <div class="toc-group">
+      <div class="toc-group-title">核心模块</div>
+      <a href="#agent">Agent</a>
+      <a href="#context">Context</a>
+      <a href="#loop">轮次与停止</a>
+      <a href="#tool">Tool</a>
+      <a href="#hooks">Hooks</a>
+      <a href="#event">Event</a>
+      <a href="#message">Message 与历史</a>
+      <a href="#model">Model 与 Provider</a>
+      <a href="#errors">错误与取消</a>
+    </div>
+    <div class="toc-group">
+      <div class="toc-group-title">扩展包</div>
+      <a href="#ext">扩展包总览</a>
+      <a href="#compact">compact</a>
+      <a href="#task">task</a>
+      <a href="#plan">plan</a>
+      <a href="#ext-misc">其余扩展</a>
+      <a href="#assemble">完整装配</a>
+    </div>
+  </nav>
+
+  <main class="prose">
+
+    <section id="quickstart">
+      <h2>快速开始<span class="anchor-badge">#quickstart</span></h2>
+      <p>引入核心包与一个 provider，十分钟内跑通一次完整对话。<code class="i">Run</code> 是阻塞调用，内部可能发生任意多轮模型调用与工具执行。</p>
+
+      <h3>安装</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">shell</span><button class="copy" type="button">复制</button></div>
+<pre><code>go get github.com/czasg/go-agent</code></pre>
+      </div>
+
+      <p>provider 与 ext 都是同一个 module 下的包，不需要单独安装：在代码里 import 后执行 <code class="i">go mod tidy</code> 即可。</p>
+
+      <h3>最小可运行程序</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	ga "github.com/czasg/go-agent"
+	"github.com/czasg/go-agent/provider/openai"
+)
+
+func main() {
+	model := openai.New(openai.Config{
+		APIKey: os.Getenv("OPENAI_API_KEY"),
+		Model:  "gpt-4.1",
+	})
+
+	a := ga.New(
+		ga.WithModel(model),
+		ga.WithInstruction("你是一个简洁的助手。"),
+		ga.WithEmitter(func(ev ga.Event) {
+			if ev.Type == ga.EvTextDelta {
+				fmt.Print(ev.Data.(ga.DeltaEvent).Text)
+			}
+		}),
+	)
+
+	r, err := a.Run(context.Background(), ga.UserMessage("北京今天多少度？"))
+	if err != nil {
+		panic(err)
+	}
+
+	fmt.Println()
+	fmt.Println("stop:", r.Reason, "turns:", r.Turn)
+}</code></pre>
+      </div>
+
+      <div class="callout">
+        <b>要点</b>：<code class="i">Run</code> 的第一个参数是 <code class="i">context.Context</code>，取消与超时只看它，每次 Run 都可以换一个；
+        返回值是本次 Run 的 <code class="i">*RunResult</code>——回答、停止原因、轮次、用量、本次新增消息都在它上面，
+        且不会被后续 Run 改写。<code class="i">a.Run</code> 永远新开一条会话；要续聊就持有 <code class="i">c := a.NewContext()</code> 然后反复 <code class="i">c.Run(...)</code>。
+      </div>
+    </section>
+
+    <section id="agent">
+      <h2>Agent<span class="anchor-badge">#agent</span></h2>
+      <p>Agent 是只读模板：构建后不再变，因此可以被多条会话并发 Run。历史、state、用量、system prompt 的会话内定制全部落在 <code class="i">*Context</code> 上。</p>
+
+      <h3>构造</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>a := ga.New(
+	ga.WithName("assistant"),
+	ga.WithDescription("通用助手"),
+	ga.WithModel(model),
+	ga.WithInstruction("你是一个简洁的助手。"),
+	ga.WithTools(readFile, grep, terminal),
+	ga.WithHooks(hooks),
+	ga.WithEmitter(emit),
+	ga.WithMaxTurns(32),
+	ga.WithMaxParallel(4),
+	ga.WithState("tenant", "acme"),
+)
+
+r, err := a.Run(ctx, ga.UserMessage("把 README 里的 TODO 找出来"))</code></pre>
+      </div>
+
+      <table>
+        <thead><tr><th>Option</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td><code>WithModel</code></td><td>绑定 Model，必填；未设置时 Run 直接返回错误</td></tr>
+          <tr><td><code>WithInstruction</code></td><td>模板的初始 instruction（system prompt），每条新会话拷一份；会话内要用 <code>c.SetInstruction</code> 改</td></tr>
+          <tr><td><code>WithTools</code> / <code>WithToolBox</code></td><td>追加工具，或整体替换工具箱</td></tr>
+          <tr><td><code>WithHooks</code></td><td>接受 <code>Hooks</code>、<code>*Hooks</code>、函数或任意带 <code>OnXxx</code> 方法的结构体</td></tr>
+          <tr><td><code>WithEmitter</code></td><td>事件出口；nil 时静默</td></tr>
+          <tr><td><code>WithMaxTurns</code> / <code>WithMaxParallel</code></td><td>轮次预算（默认 128）、同轮工具并发上限（默认 4）</td></tr>
+          <tr><td><code>WithState</code></td><td>写入 key-value 状态，跨 Run 存活，Clone 时浅拷贝</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Run 与会话</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>c := a.NewContext()
+
+r, err := c.Run(ctx, ga.UserMessage("你好"))
+
+fmt.Println(r.Text())
+fmt.Println(r.Turn, r.Usage.TotalTokens)
+
+for _, m := range r.Added {
+	fmt.Println(m.Role, m.Text())
+}
+for _, m := range c.Messages() {
+	_ = m // 全量历史
+}
+
+switch r.Reason {
+case ga.StopNoTool:
+case ga.StopByTool:
+	fmt.Println("工具主动暂停：", r.StopTool.Name)
+case ga.StopMaxTurns:
+	fmt.Println("轮次预算耗尽")
+}
+
+// 续聊：同一条会话再 Run，每次可以换一个 ctx
+r, err = c.Run(ctx, ga.UserMessage("再总结一下"))
+
+// 只跑一次、不打算续聊：a.Run(ctx, msg) 等价于 a.NewContext().Run(ctx, msg)
+_, _ = a.Run(ctx, ga.UserMessage("一次性提问"))</code></pre>
+      </div>
+
+      <p><b>两个对象</b>：<code class="i">Context</code> 是会话（<code class="i">Messages()</code> 全量历史、<code class="i">Usage()</code> 累计用量、<code class="i">Runs</code> 跑过几次，
+      历史操作 <code class="i">Update</code>/<code class="i">Set</code>/<code class="i">Edit</code>/<code class="i">Remove</code>… 都在它上面）；
+      <code class="i">RunResult</code> 是一次 Run 的快照（<code class="i">Text()</code>、<code class="i">Reason</code>、<code class="i">StopTool</code>、<code class="i">Turn</code> 本次轮数、<code class="i">Usage</code> 本次用量、<code class="i">Added</code> 本次新增消息、<code class="i">StopMessage()</code>）。
+      结果独立于会话，按轮次收集是安全的：</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>var results []*ga.RunResult
+for _, q := range questions {
+	res, _ := c.Run(ctx, ga.UserMessage(q))
+	results = append(results, res)
+}
+// results[i].Text() 各自独立，不会被后面的 Run 覆盖</code></pre>
+      </div>
+
+      <h3>Clone：多会话隔离</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>base := ga.New(
+	ga.WithModel(model),
+	ga.WithInstruction("你是助手"),
+	ga.WithTools(fs.Tools()...),
+	ga.WithHooks(h),
+)
+
+first := base.NewContext()
+_, _ = first.Run(ctx, ga.UserMessage("第一个会话"))
+
+second := base.Clone()
+_, _ = second.NewContext().Run(ctx, ga.UserMessage("第二个会话"))</code></pre>
+      </div>
+      <p>会话就是 <code class="i">Context</code>：每个 <code class="i">a.NewContext()</code> 是一条独立会话，各自持有历史，互不干扰。
+      续聊就是对同一条会话再次 <code class="i">c.Run(ctx, ...)</code>；<code class="i">a.Run(ctx, ...)</code> 永远新开一条。
+      需要在另一份装配（换模型/换工具）上接着同一段历史时，把消息搬进新会话即可。</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>other := base.Clone()                            // 换一份装配
+c := other.NewContext()
+for _, m := range prev.Messages() {              // 把历史搬过去
+	c.Append(m)
+}
+c.SetInstruction(prev.Instruction())             // 需要的话一并带上
+_, err := c.Run(ctx, ga.UserMessage("继续"))</code></pre>
+      </div>
+      <p>直接把别的 Agent 的 Context 传给 <code class="i">Run</code> 会返回 <code class="i">ErrForeignSession</code>，不会静默开一条新会话丢掉历史。</p>
+
+      <h3>State</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>// state 属于会话，不属于模板。值只能是 string：要存结构体自己序列化
+c.SetState("phase", "explore")
+v, ok := c.State("phase")
+c.SetState("phase", "")          // 空串即删除
+
+// 构造期给定初始值：每条新会话拿到一份浅拷贝
+base := ga.New(ga.WithState("phase", "explore"))
+
+// GetState 按 JSON 反序列化，存什么类型就取回什么类型
+type planState struct{ Step int `json:"step"` }
+c.SetState("plan", `{"step":3}`)
+if st, ok := ga.GetState[planState](c, "plan"); ok {
+	_ = st.Step                // 3
+}</code></pre>
+      </div>
+      <p>Agent 是只读模板，不持有 state：同名两个会话的 state 互不可见。需要先写好 state 再跑时，用 <code class="i">a.NewContext()</code> 建会话。</p>
+      <p><b>为什么只收 string</b>：存结构体看起来方便，但读回来只能靠类型断言，跨进程就不成立了。限制成 string 后 <code class="i">GetState[T]</code> 走 JSON，存和取是对称的。</p>
+    </section>
+
+    <section id="context">
+      <h2>Context<span class="anchor-badge">#context</span></h2>
+      <p>每次 Run 生成一个 <code class="i">*Context</code>，它同时是 <code class="i">context.Context</code> 和运行态容器：轮次、用量、临时消息、system section、
+      span 信息、父子关系都挂在上面。它通过 <code class="i">ctx.Value</code> 传递；续聊时把会话再包一层 <code class="i">WithTimeout</code>/<code class="i">WithCancel</code> 传进来，这一层的取消与超时只作用于当轮，会话本身照常续上。</p>
+
+      <h3>注入临时消息</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>c.InjectText(ga.RoleUser, "[提醒] 回答控制在两句话内。", ga.ScopeCall)
+c.Inject(ga.UserMessage("记住：不要改 go.mod"), ga.ScopeHistory)
+c.InjectText(ga.RoleUser, "[重点] 优先看并发路径", ga.ScopeFor(3))</code></pre>
+      </div>
+
+      <table>
+        <thead><tr><th>Scope</th><th>可见范围</th><th>是否落历史</th></tr></thead>
+        <tbody>
+          <tr><td><code>ScopeHistory</code>（-1）</td><td>不挂请求，写入历史，后续每轮都在</td><td>是</td></tr>
+          <tr><td><code>ScopeCall</code>（1）</td><td>挂下一次模型调用</td><td>否</td></tr>
+          <tr><td><code>ScopeFor(n)</code></td><td>连续挂接下来的 n 次模型调用</td><td>否</td></tr>
+        </tbody>
+      </table>
+      <div class="callout">
+        <b>生效时机</b>：<code class="i">Inject</code> 不当场写任何东西，只入队。真正的结算发生在下一次模型调用前：
+        那时历史必然是配好的（不会有 tool_calls 在等结果）。所以工具执行期间、另一个 goroutine 里都可以直接注入，
+        不需要关心当前跑到哪一步。
+      </div>
+      <p>临时消息统一追加在请求末尾（历史之后），不修改历史顺序。同一个 scope 连续注入多条时按注入顺序排列。</p>
+
+      <h3>System section</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>c.SetSystemSection("env", "# 运行环境\n操作系统：windows\n工作区：D:/repo")
+c.SetSystemSection("notes", "")
+print := c.SystemSection("env")</code></pre>
+      </div>
+      <p>section 按 key 排序后拼接，追加在 system prompt 之后；同一个 key 覆盖，所以长度恒定——这就是它存在的理由：
+      每轮都会变的内容（压缩摘要、工作笔记）不该用 <code class="i">Append(SystemMessage)</code> 塞进历史，否则会无限增长。</p>
+
+      <p><b>分工</b>：静态内容在 <code class="i">OnStart</code> 里写一次；需要随轮更新的动态内容在 <code class="i">OnTurnStart</code> /
+      <code class="i">OnModelStart</code> 里覆盖同一个 key。注意动态内容放在 system 头部会让前缀缓存在它变化的那一轮整体失效；
+      压缩本身也会让缓存重置一次（历史被改写），这是压缩的固有代价。</p>
+
+      <h3>改写历史</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>c.Update(id, func(m *ga.Message) {
+	m.Content = "[已脱敏]"
+})
+
+c.RemoveWhere(func(m *ga.Message) bool {
+	return m.Role == ga.RoleTool &amp;&amp; m.EstimateTokens() &lt; 32
+})
+
+c.Edit(func(msgs []*ga.Message) []*ga.Message {
+	return append(msgs[:1], msgs[2:]...)
+})</code></pre>
+      </div>
+      <p>历史消息进入后视为只读：<code class="i">Update</code> 在副本上改再替换指针，<code class="i">Edit</code> 整体替换切片，本轮视图
+      （<code class="i">RunResult.Added</code> / <code class="i">TurnMessages</code>）会同步修正。</p>
+
+      <h3>子 agent</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>child := c.Child(sub, ga.EventsTransparent)
+defer child.Close()
+
+r, err := child.Run(child.RunContext(), ga.UserMessage("只读检索：找到 route 定义的位置"))
+fmt.Println(child.Depth, child.Span, child.Usage())</code></pre>
+      </div>
+      <p><code class="i">Close</code> 把子 run 的用量回滚进父上下文；子上下文继承取消链，父被取消时子一并结束。</p>
+
+      <table>
+        <thead><tr><th>EventsMode</th><th>子 agent 事件去向</th></tr></thead>
+        <tbody>
+          <tr><td><code>EventsTransparent</code></td><td>透传给父的 emitter，标记 <code>Internal=true</code></td></tr>
+          <tr><td><code>EventsOwn</code></td><td>走子 agent 自己的 emitter</td></tr>
+          <tr><td><code>EventsSilent</code></td><td>全部静默</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="loop">
+      <h2>轮次与停止<span class="anchor-badge">#loop</span></h2>
+      <p>一次 Run 是「模型 → 工具 → 模型」的循环，每轮最多一次模型调用和一批并行工具。轮次上限、截断、钩子裁决共同决定循环何时结束。</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>a := ga.New(
+	ga.WithModel(model),
+	ga.WithMaxTurns(24),
+	ga.WithHooks(ga.Hooks{}.OnMaxTurns(func(c *ga.Context) ga.Decision {
+		return ga.Stop(ga.AssistantMessage("预算用尽，先给你阶段结论。"))
+	})),
+)</code></pre>
+      </div>
+
+      <table>
+        <thead><tr><th>StopReason</th><th>含义</th><th>err</th></tr></thead>
+        <tbody>
+          <tr><td><code>StopNoTool</code></td><td>本轮无工具调用，正常收尾</td><td>nil</td></tr>
+          <tr><td><code>StopByTool</code></td><td>工具返回 <code>AsStop</code>（ask / plan 的暂停点）</td><td>nil</td></tr>
+          <tr><td><code>StopByHook</code></td><td>钩子返回 <code>Stop</code></td><td>nil</td></tr>
+          <tr><td><code>StopMaxTurns</code></td><td>轮次预算耗尽</td><td>nil</td></tr>
+          <tr><td><code>StopTruncated</code></td><td>FinishReason 为 length / max_tokens</td><td>nil</td></tr>
+          <tr><td><code>StopError</code></td><td>框架级失败：hook Fail、工具 panic、模型错误</td><td>有</td></tr>
+          <tr><td><code>StopCanceled</code></td><td>ctx 取消或超时</td><td>有</td></tr>
+        </tbody>
+      </table>
+
+      <h3>异步 Run</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>c := a.NewContext()
+h := c.RunAsync(ctx, ga.UserMessage("跑一遍全量测试"))
+defer h.Cancel()
+
+for e := range h.Events() {
+	switch e.Type {
+	case ga.EvTextDelta:
+		fmt.Print(e.Data.(ga.DeltaEvent).Text)
+	case ga.EvToolStart:
+		fmt.Println("\n[工具]", e.Data.(ga.ToolEvent).Name)
+	}
+}
+
+r, err := h.Wait()
+fmt.Println(r.Text())
+
+// 会话还在手上，可以接着跑
+_, _ = h.Session()</code></pre>
+      </div>
+      <p>同步 <code class="i">emitter</code> 会阻塞工具执行，要做流式 UI 就用 <code class="i">RunAsync</code>：
+      事件流入一个 256 缓冲的通道（满了会阻塞 Run；取消后直接丢弃剩余事件），<code class="i">Wait</code> 拿最终结果并顺手排空通道，所以不消费 Events 也不会卡住。
+      事件只流到这一条会话，装配期的 <code class="i">WithEmitter</code> 仍然会收到。</p>
+
+      <h3>超时与取消</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+defer cancel()
+
+c := a.NewContext()
+r, err := c.Run(ctx, ga.UserMessage("跑一遍全量测试"))
+if errors.Is(err, context.DeadlineExceeded) {
+	fmt.Println("已取消，已完成部分：", len(r.Added))
+}
+
+// 每次 Run 都能换一个 ctx：这次给 90s，下次给 30s
+r, err = c.Run(shortCtx, ga.UserMessage("再试一次"))</code></pre>
+      </div>
+      <div class="callout warn">
+        <b>注意</b>：取消只对尚未启动的工具生效，已经在执行的工具不会被打断；同轮并行的工具用 <code class="i">SerialKey</code> 可串行化。
+      </div>
+
+      <h3>工具串行化</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>git := ga.NewTool("git", "执行 git 命令", func(c *ga.Context, in gitArgs) *ga.ToolResult {
+	return ga.Result(run(in))
+})
+git.SerialKey = "repo-lock"</code></pre>
+      </div>
+      <p><code class="i">SerialKey</code> 相同的工具不并发：同轮多个调用按 key 排队。锁不可重入，同 key 工具里再同步调用同 key 会死锁。</p>
+    </section>
+
+    <section id="tool">
+      <h2>Tool<span class="anchor-badge">#tool</span></h2>
+      <p>工具是唯一有副作用的出口。参数结构体用反射生成 JSON Schema，失败与成功都通过 <code class="i">*ToolResult</code> 表达。</p>
+
+      <h3>类型化定义</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>type WeatherArgs struct {
+	City string `json:"city" desc:"城市名，如 北京" required:"true"`
+	Unit string `json:"unit,omitempty" desc:"温度单位" enum:"celsius,fahrenheit" default:"celsius"`
+}
+
+weather := ga.NewTool("get_weather", "查询指定城市的实时天气",
+	func(c *ga.Context, in WeatherArgs) *ga.ToolResult {
+		data, err := svc.Query(c, in.City, in.Unit)
+		if err != nil {
+			return ga.Err(err)
+		}
+		return ga.Result(data)
+	})</code></pre>
+      </div>
+
+      <table>
+        <thead><tr><th>Struct tag</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td><code>json</code></td><td>字段名；<code>omitempty</code> 使其非必填；<code>-</code> 跳过</td></tr>
+          <tr><td><code>desc</code></td><td>写进 schema 的 description</td></tr>
+          <tr><td><code>enum</code></td><td>逗号分隔的枚举值</td></tr>
+          <tr><td><code>default</code></td><td>默认值，同时使字段非必填</td></tr>
+          <tr><td><code>required</code></td><td><code>true</code> 强制必填</td></tr>
+        </tbody>
+      </table>
+
+      <h3>保留原始 JSON</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>shell := ga.NewToolRaw("shell", "执行命令",
+	ga.SchemaOf[ShellArgs](),
+	func(c *ga.Context, raw json.RawMessage) *ga.ToolResult {
+		var in ShellArgs
+		if err := json.Unmarshal(raw, &amp;in); err != nil {
+			return ga.Err(err)
+		}
+		return ga.Result(in)
+	})</code></pre>
+      </div>
+
+      <h3>结果构造</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>ga.Result("纯文本")                  // string
+ga.Result(map[string]any{"ok": true}) // 自动 JSON 序列化
+ga.Result([]ga.Part{                  // 多模态结果
+	ga.TextPart("截图如下"),
+	ga.ImageData("image/png", base64Png),
+})
+
+ga.Err(err)                          // IsError=true，结果回给模型
+ga.Result(msg).AsErr()               // 同上，自定义文案
+ga.Result(payload).AsStop()          // 结束整个 run
+ga.Result("ok").WithMeta("path", p)  // 附加元数据</code></pre>
+      </div>
+
+      <h3>工具箱</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>a.Tools.Add(t1, t2)
+a.Tools.Replace(tool)
+a.Tools.Remove("shell")
+
+a.Tools.Allow("read_file", "grep")
+a.Tools.Deny("terminal")
+a.Tools.Reset()
+
+hits := a.Tools.EnableMatching("file")</code></pre>
+      </div>
+      <p><code class="i">Allow</code> 非空时变成白名单（未列入的工具对模型不可见），<code class="i">Deny</code> 优先于白名单；
+      实际执行还会再校验一次，模型硬点被拒工具会得到框架级失败。</p>
+    </section>
+
+    <section id="hooks">
+      <h2>Hooks<span class="anchor-badge">#hooks</span></h2>
+      <p>钩子是引擎的介入点。每个阶段返回一个 <code class="i">Decision</code>：</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>ga.Next()                                  // 继续
+ga.Stop(ga.AssistantMessage("到此为止"))    // 带一条消息收尾，Run 以 StopByHook 结束
+ga.Fail(errors.New("策略拒绝"))             // 终止 Run，返回错误</code></pre>
+      </div>
+
+      <table>
+        <thead><tr><th>钩子</th><th>签名</th><th>时机</th></tr></thead>
+        <tbody>
+          <tr><td><code>OnStart</code></td><td><code>func(*Context)</code></td><td><b>会话创建时一次</b>（NewContext / Child），写静态 system 的正确位置</td></tr>
+          <tr><td><code>OnRunStart</code></td><td><code>func(*Context)</code></td><td>每次 Run 开始，输入已入历史</td></tr>
+          <tr><td><code>OnTurnStart</code></td><td><code>func(*Context) Decision</code></td><td>每轮开始，注入临时消息的常用位置</td></tr>
+          <tr><td><code>OnModelStart</code></td><td><code>func(*Context, *ModelRequest) Decision</code></td><td>模型调用前，可改写 Request</td></tr>
+          <tr><td><code>OnModelEnd</code></td><td><code>func(*Context, *ModelResponse) Decision</code></td><td>模型返回后，可改写或丢弃消息</td></tr>
+          <tr><td><code>OnToolStart</code></td><td><code>func(*Context, *ToolCall, *Tool) Decision</code></td><td>工具执行前，可拒绝或中止</td></tr>
+          <tr><td><code>OnToolEnd</code></td><td><code>func(*Context, *ToolCall, *ToolResult) Decision</code></td><td>工具返回后，可改写结果</td></tr>
+          <tr><td><code>OnTurnEnd</code></td><td><code>func(*Context) Decision</code></td><td>轮末，压缩、统计的落地点</td></tr>
+          <tr><td><code>OnShouldStop</code></td><td><code>func(*Context) Decision</code></td><td>本轮无工具调用时，收尾之前</td></tr>
+          <tr><td><code>OnMaxTurns</code></td><td><code>func(*Context) Decision</code></td><td>轮次预算耗尽时，可给收尾消息</td></tr>
+          <tr><td><code>OnError</code></td><td><code>func(*Context, error) Decision</code></td><td>模型出错时，可 Stop 吞掉错误</td></tr>
+          <tr><td><code>OnRunEnd</code></td><td><code>func(*Context, StopReason)</code></td><td>Run 结束，不可拦截</td></tr>
+        </tbody>
+      </table>
+
+      <div class="callout warn">
+        <b>生命周期分层</b>：<code class="i">OnStart</code> 每个会话只触发一次，整个 loop 都不再执行；
+        其余 <code class="i">OnXxx</code> 都在 loop 内部，每次 Run 或每轮触发。
+        静态的 system 内容（运行环境、技能清单……）写 <code class="i">OnStart</code>，不要挂在 <code class="i">OnRunStart</code> 上。
+      </div>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>a := ga.New(
+	ga.WithModel(m),
+	ga.WithInstruction("你是助手"),
+	ga.WithHooks(ga.Hooks{}.
+		OnStart(func(c *ga.Context) {
+			c.SetSystemSection("env", buildHint(workspace)) // 整个会话只写这一次
+		}).
+		OnTurnStart(func(c *ga.Context) ga.Decision {
+			c.InjectText(ga.RoleUser, "[提醒]", ga.ScopeCall)
+			return ga.Next()
+		}),
+	),
+)</code></pre>
+      </div>
+
+      <h3>链式组装</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>h := ga.NewHooks().
+	OnTurnStart(func(c *ga.Context) ga.Decision {
+		c.InjectText(ga.RoleUser, "[提醒] 回答控制在两句话内。", ga.ScopeCall)
+		return ga.Next()
+	}).
+	OnToolEnd(func(c *ga.Context, call *ga.ToolCall, res *ga.ToolResult) ga.Decision {
+		if len(res.Content) &gt; 8000 {
+			res.Content = res.Content[:8000] + "\n[已截断]"
+		}
+		return ga.Next()
+	})
+
+a := ga.New(ga.WithModel(model), ga.WithHooks(h))</code></pre>
+      </div>
+
+      <h3>结构体插件</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>type audit struct{ file *os.File }
+
+func (a audit) OnToolEnd(c *ga.Context, call *ga.ToolCall, res *ga.ToolResult) ga.Decision {
+	fmt.Fprintf(a.file, "%s %s error=%v\n", call.Name, call.Arguments, res.IsError)
+	return ga.Next()
+}
+
+ga.New(ga.WithModel(model), ga.WithHooks(audit{file: f}))</code></pre>
+      </div>
+
+      <div class="callout">
+        <b>裁决顺序</b>：本轮已经得出停止原因（如截断、工具 stop）时，<code class="i">OnTurnEnd</code> 只能 <code class="i">Fail</code>，不能改写成 Stop；
+        钩子 panic 会被兜住并转成 <code class="i">Fail</code>；<code class="i">OnRunEnd</code> 的 panic 只发一条 error 事件。
+      </div>
+    </section>
+
+    <section id="event">
+      <h2>Event<span class="anchor-badge">#event</span></h2>
+      <p>事件是只读的观测通道。Emitter 在调用它的 goroutine 上同步执行，写日志、推 SSE、刷 UI 都可以，但不要在里面阻塞太久。</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>emit := func(ev ga.Event) {
+	switch ev.Type {
+	case ga.EvRunStart:
+		log.Printf("run %s start depth=%d", ev.RunID, ev.Depth)
+	case ga.EvTextDelta:
+		fmt.Print(ev.Data.(ga.DeltaEvent).Text)
+	case ga.EvToolStart:
+		d := ev.Data.(ga.ToolEvent)
+		log.Printf("tool %s args=%s", d.Name, d.Args)
+	case ga.EvToolEnd:
+		d := ev.Data.(ga.ToolEvent)
+		log.Printf("tool %s done in %s err=%v", d.Name, d.Duration, d.Err)
+	case ga.EvModelEnd:
+		d := ev.Data.(ga.ModelEndEvent)
+		log.Printf("model tokens=%d finish=%s", d.Usage.TotalTokens, d.FinishReason)
+	case ga.EvRunEnd:
+		d := ev.Data.(ga.RunEndEvent)
+		log.Printf("run end: %s", d.Reason)
+	}
+}</code></pre>
+      </div>
+
+      <table>
+        <thead><tr><th>事件</th><th>Data</th><th>时机</th></tr></thead>
+        <tbody>
+          <tr><td><code>run_start</code></td><td><code>RunStartEvent</code></td><td>Run 开始</td></tr>
+          <tr><td><code>turn_start</code> / <code>turn_end</code></td><td><code>TurnEvent</code></td><td>每轮起止，turn_end 带本轮消息与用量</td></tr>
+          <tr><td><code>model_start</code></td><td><code>ModelStartEvent</code></td><td>模型调用前，含消息数与工具数（完整请求见 OnModelStart 钩子）</td></tr>
+          <tr><td><code>text_delta</code> / <code>thinking_delta</code></td><td><code>DeltaEvent</code></td><td>流式增量</td></tr>
+          <tr><td><code>tool_delta</code></td><td><code>ToolDeltaEvent</code></td><td>工具参数增量</td></tr>
+          <tr><td><code>model_end</code></td><td><code>ModelEndEvent</code></td><td>模型返回、消息入历史后</td></tr>
+          <tr><td><code>tool_start</code> / <code>tool_end</code></td><td><code>ToolEvent</code></td><td>单个工具起止，end 带耗时与错误</td></tr>
+          <tr><td><code>hook</code></td><td><code>HookEvent</code></td><td>钩子返回 Stop / Fail</td></tr>
+          <tr><td><code>error</code></td><td><code>ErrorEvent</code></td><td>模型、工具、钩子错误</td></tr>
+          <tr><td><code>run_end</code></td><td><code>RunEndEvent</code></td><td>Run 结束，含结果与原因</td></tr>
+        </tbody>
+      </table>
+
+      <h3>追踪字段</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>ctx := ga.WithTraceID(context.Background(), "req-8f21")
+
+ga.WithEmitter(func(ev ga.Event) {
+	fmt.Println(ev.TraceID, ev.RootID, ev.RunID, ev.ParentID)
+	fmt.Println(ev.Span, ev.Depth, ev.Turn, ev.Owner, ev.Internal)
+})</code></pre>
+      </div>
+      <p><code class="i">Span</code> 是逐层的 run 路径（<code class="i">run_a/run_b</code>），<code class="i">Depth</code> 标识子智能体层级；
+      子 agent 的事件默认 <code class="i">Internal=true</code>，方便 UI 折叠。</p>
+    </section>
+
+    <section id="message">
+      <h2>Message 与历史<span class="anchor-badge">#message</span></h2>
+      <p>消息是唯一的数据契约，OpenAI、Anthropic、Responses API 都由它映射而来。</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>m := &amp;ga.Message{
+	Role:             ga.RoleUser,
+	Content:          "这张图里有什么？",
+	ReasoningContent: "",
+	MultiContent: []ga.Part{
+		ga.TextPart("这张图里有什么？"),
+		ga.ImagePart("https://example.com/a.png"),
+		ga.ImageData("image/png", base64Png),
+	},
+	Meta: map[string]any{"source": "upload"},
+}
+
+ga.UserMessage("纯文本")
+ga.AssistantMessage("回答")
+ga.SystemMessage("规则")
+ga.ToolMessage(callID, "get_weather", `{"temp": 21}`)</code></pre>
+      </div>
+
+      <h3>历史操作</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>c := a.NewContext()
+r, _ := c.Run(ctx, ga.UserMessage("第一句"))
+r, _ = c.Run(ctx, ga.UserMessage("第二句"))   // 续聊靠会话本身，不靠结果
+
+c.Len()
+c.Last()
+c.Find(func(m *ga.Message) bool { return m.Role == ga.RoleSystem })
+c.FindLast(func(m *ga.Message) bool { return m.Role == ga.RoleAssistant })
+c.IndexOf(id)
+
+c.InsertBefore(id, ga.UserMessage("补充材料"))
+c.Set(i, msg)
+c.Remove(i)
+c.RemoveWhere(func(m *ga.Message) bool { return m.Ephemeral() })</code></pre>
+      </div>
+
+      <h3>token 估算与轮次切分</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>ga.Tokens(c.Messages())
+c.ContextTokens()
+m.EstimateTokens()
+
+for _, r := range c.Rounds() {
+	fmt.Println(r.Start, r.End, r.Tokens())
+}</code></pre>
+      </div>
+      <p>token 估算优先使用历史里最近一条 assistant 消息的真实 <code class="i">Usage.TotalTokens</code>，其后的消息按字符估算；
+      中文按 1 字 1 token、ASCII 按 4 字符 1 token 粗算，图片固定 85 token。</p>
+
+      <h3>临时消息标记</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>if m.Ephemeral() {
+	fmt.Println(m.Meta["ephemeral"])
+}
+
+m.SetMeta("tags", []string{"todo"})
+v, ok := m.MetaValue("tags")</code></pre>
+      </div>
+    </section>
+
+    <section id="model">
+      <h2>Model 与 Provider<span class="anchor-badge">#model</span></h2>
+      <p>模型接口极小，实现两个方法就能接任何后端；实现 <code class="i">StreamModel</code> 则自动获得流式与增量事件。</p>
+
+      <p>入参是会话本身（与工具处理器一致），需要取消链、事件出口时用 <code class="i">s.RunContext()</code> / <code class="i">s.Emit()</code>。
+      纯 HTTP provider 通常只用第一句：</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>func (c *Client) Generate(s *ga.Context, req *ga.ModelRequest) (*ga.ModelResponse, error) {
+	ctx := s.RunContext()          // 取消、超时、trace 都在这上面
+	httpReq, err := c.newRequest(ctx, body)
+	// ...
+}</code></pre>
+      </div>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>type Model interface {
+	Name() string
+	Generate(s *Context, req *ModelRequest) (*ModelResponse, error)
+}
+
+type StreamModel interface {
+	Model
+	Stream(s *Context, req *ModelRequest) (ModelStream, error)
+}
+
+type ModelStream interface {
+	Recv() (*StreamChunk, error)
+	Close() error
+}</code></pre>
+      </div>
+
+      <h3>OpenAI Chat Completions</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>m := openai.New(openai.Config{
+	APIKey:     os.Getenv("OPENAI_API_KEY"),
+	BaseURL:    "https://api.openai.com/v1",
+	Model:      "gpt-4.1",
+	MaxTokens:  8192,
+	Headers:    map[string]string{"X-Tenant": "acme"},
+	HTTPClient: &amp;http.Client{Timeout: 5 * time.Minute},
+})</code></pre>
+      </div>
+
+      <h3>OpenAI Responses API</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>m := openai.NewResponses(openai.Config{
+	APIKey: os.Getenv("OPENAI_API_KEY"),
+	Model:  "gpt-5",
+})</code></pre>
+      </div>
+      <p>Responses 客户端支持工具结果携带图片；Chat Completions 的 tool 消息只接受文本，遇到图片会直接报错。</p>
+
+      <h3>Anthropic</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>m := anthropic.New(anthropic.Config{
+	APIKey:    os.Getenv("ANTHROPIC_API_KEY"),
+	Model:     "claude-sonnet-4-5",
+	MaxTokens: 8192,
+})</code></pre>
+      </div>
+
+      <h3>模型中间件</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>m = ga.UseModel(m, modelretry.Model(
+	modelretry.WithMaxAttempts(4),
+	modelretry.WithBaseDelay(500*time.Millisecond),
+))
+
+m = ga.UseModel(m, func(next ga.Model) ga.Model {
+	return &logged{next: next}
+})</code></pre>
+      </div>
+
+      <h3>请求定制</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>ga.WithHooks(ga.Hooks{}.OnModelStart(func(c *ga.Context, req *ga.ModelRequest) ga.Decision {
+	req.Params["temperature"] = 0.2
+	req.Extra["reasoning"] = map[string]any{"effort": "medium"}
+	return ga.Next()
+}))</code></pre>
+      </div>
+      <p><code class="i">Params</code> 与 <code class="i">Extra</code> 会被 provider 平铺进请求体，是按厂商扩展参数的统一出口。</p>
+    </section>
+
+    <section id="errors">
+      <h2>错误与取消<span class="anchor-badge">#errors</span></h2>
+      <p>错误分两层：模型/网络的 <code class="i">APIError</code>、run 级别的 <code class="i">RunError</code>。
+      带 <code class="i">Retryable()</code> 的错误能被 <code class="i">modelretry</code> 识别，<code class="i">errors.As</code> / <code class="i">errors.Is</code> 可一路穿透。</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>c, err := a.Run(ctx)
+if err != nil {
+	var re *ga.RunError
+	if errors.As(err, &amp;re) {
+		log.Printf("stage=%s turn=%d span=%s cause=%v", re.Stage, re.Turn, re.Span, re.Unwrap())
+	}
+
+	var api *ga.APIError
+	if errors.As(err, &amp;api) &amp;&amp; api.Retryable() {
+		time.Sleep(2 * time.Second)
+		r, err = c.Run(ctx)
+	}
+
+	if errors.Is(err, context.Canceled) {
+		log.Println("用户取消，已完成：", len(r.Added))
+	}
+}</code></pre>
+      </div>
+
+      <div class="callout warn">
+        <b>Agent 是一份装配</b>：<code class="i">a.Run(ctx, ...)</code> 新开一条会话并跑完，适合一次性对话。
+        要续聊就持有会话本身：<code class="i">c := a.NewContext()</code> 之后 <code class="i">c.Run(ctx, ...)</code> 反复推进，每次可以换一个 ctx。
+      </div>
+    </section>
+
+    <section id="ext">
+      <h2>扩展包总览<span class="anchor-badge">#ext</span></h2>
+      <p>核心保持最小，能力都放在 <code class="i">ext/</code>。每个包只依赖核心，按需装配。</p>
+
+      <table>
+        <thead><tr><th>包</th><th>解决什么</th><th>装配方式</th></tr></thead>
+        <tbody>
+          <tr><td><code>compact</code></td><td>模型自己管理上下文：摘要、笔记、原文归档与按需取回</td><td><code>WithHooks(h)</code> + <code>WithTools(h.Tools()...)</code></td></tr>
+          <tr><td><code>task</code></td><td>把独立子任务派给另一个 agent，结果直接回传</td><td><code>t.Options()</code></td></tr>
+          <tr><td><code>plan</code></td><td>先出计划、确认后执行，进度以 system 注入</td><td><code>p.Options()</code></td></tr>
+          <tr><td><code>filesystem</code></td><td>read_file / write_file / edit_file / terminal 四个工具</td><td><code>fs.Options()</code></td></tr>
+          <tr><td><code>skill</code></td><td>扫描 <code>&lt;name&gt;/SKILL.md</code>，按需加载技能正文</td><td><code>r.Options()</code></td></tr>
+          <tr><td><code>offload</code></td><td>超长工具输出落盘，正文只留开头与路径</td><td><code>WithHooks(offload.New())</code></td></tr>
+          <tr><td><code>repetition</code></td><td>检测流式复读退化并中断</td><td>包在 Model 外</td></tr>
+          <tr><td><code>modelretry</code></td><td>指数退避重试可重试错误</td><td>包在 Model 外</td></tr>
+          <tr><td><code>approve</code></td><td>工具执行前的人工审批中间件</td><td><code>Tools.UseFor(names, mw)</code></td></tr>
+          <tr><td><code>ask</code></td><td>向用户提问并暂停，答复后续跑同一历史</td><td><code>WithTools(ask.New())</code></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="compact">
+      <h2>compact：让模型自己管上下文<span class="anchor-badge">#compact</span></h2>
+      <p>框架只做两件它才有资格做的事：算 token、到阈值时提醒模型。压什么、留什么、丢什么，由模型在工具调用里决定。</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>mem := compact.New(
+	compact.WithContextWindow(200_000),
+	compact.WithKeepRounds(2),
+	compact.WithMaxNote(4000),
+	compact.WithDir("./.ga/session-a"),
+)
+
+a := ga.New(
+	ga.WithModel(model),
+	ga.WithHooks(mem),
+	ga.WithTools(mem.Tools()...),
+)</code></pre>
+      </div>
+
+      <table>
+        <thead><tr><th>工具</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td><code>compact_note</code></td><td>跨压缩存活的工作笔记，追加 / 整体改写 / 清空</td></tr>
+          <tr><td><code>compact</code></td><td>提交 digest，本轮结束时归档早期历史并整体替换摘要</td></tr>
+          <tr><td><code>compact_recall</code></td><td>按关键词从归档 jsonl 里取回原文</td></tr>
+        </tbody>
+      </table>
+
+      <p>三类信息各有归处：约束与目标留在 system prompt；决策与进展进 digest；原始证据归档到磁盘。
+      摘要与笔记以 system section 形式每轮渲染，因此不占历史 token。</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">text</span><button class="copy" type="button">复制</button></div>
+<pre><code>.ga/session-a/
+├── digest.md
+├── notes.md
+└── 20261207/
+    └── compact-1796543210.jsonl</code></pre>
+      </div>
+
+      <p><code class="i">Dir</code> 就是会话目录：指向同一目录的会话共用同一份摘要与笔记。但 <code class="i">Dir</code> 里没有对话历史，
+      新会话要自己把上一次的 <code class="i">Messages()</code> 装回去。嵌套 run 自动按 <code class="i">RunID</code> 开子目录，不会和父会话混写。</p>
+    </section>
+
+    <section id="task">
+      <h2>task：派生子智能体<span class="anchor-badge">#task</span></h2>
+      <p>把一段自包含的子任务交给另一个 agent，返回值就是它的最终回答。子 agent 看不到当前对话，因此任务描述必须自带目标、输入与验收标准。</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>explorer := ga.New(
+	ga.WithName("explorer"),
+	ga.WithDescription("只读探索者：检索并阅读代码，返回自包含的结论"),
+	ga.WithModel(model),
+	ga.WithTools(readFile, grep),
+)
+
+t := task.New(
+	task.WithAgent(explorer),
+	task.WithEvents(ga.EventsSilent),
+)
+
+a := ga.New(
+	ga.WithModel(model),
+	t.Options()...,
+)</code></pre>
+      </div>
+
+      <ul>
+        <li>不传 <code class="i">WithAgent</code> 时目标只有 <code class="i">self</code>，即当前 agent 的克隆（工具与配置相同）。</li>
+        <li><code class="i">WithAgent</code> 要求目标有 <code class="i">Name</code> 与 <code class="i">Description</code>，缺失会在构造时 panic。</li>
+        <li>子 agent 以空历史、空 state 起步，并摘掉 task 工具，最多嵌套 3 层。</li>
+        <li>子任务跑满轮次或输出被截断时，返回文本尾部会自动附上提示。</li>
+      </ul>
+    </section>
+
+    <section id="plan">
+      <h2>plan：先规划再执行<span class="anchor-badge">#plan</span></h2>
+      <p>一个 <code class="i">plan</code> 工具加一段规划 prompt。提交计划不中断本轮：首次提交直接生效并继续执行；传 <code class="i">WithConfirm</code> 就在同轮问一次，通过继续、拒绝只把原因回给模型。计划默认存在会话 state 里，每轮以临时消息注入，全部完成后自动清除；需要跨会话保留时用 <code class="i">WithDir</code> 落到文件。</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>p := plan.New(
+	plan.WithConfirm(func(ctx context.Context, pl plan.Plan) (plan.Decision, error) {
+		ok := confirmInUI(pl)
+		if !ok {
+			return plan.Decision{Approved: false, Reason: "先补测试再动手"}, nil
+		}
+		return plan.Decision{Approved: true}, nil
+	}),
+)
+
+a := ga.New(ga.WithModel(model), p.Options()...)
+
+cur, ok := p.Current(a)
+p.Apply(a, "重构工具执行层", []plan.Step{
+	{Title: "补齐 execTools 单测", Status: plan.StatusInProgress},
+	{Title: "抽出调度器"},
+})</code></pre>
+      </div>
+
+      <p>不传 <code class="i">WithConfirm</code> 时，首次提交计划会让本轮暂停（<code class="i">StopByTool</code>），用户确认后把同一个 <code class="i">Context</code> 再交给 <code class="i">Run</code> 才生效。
+      想在同一轮里确认完就继续，就传 <code class="i">WithConfirm</code>。</p>
+
+      <h3>落盘：跨会话恢复计划</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>p := plan.New(
+	plan.WithDir(sessionDir),   // 落到 sessionDir/plan.json
+	plan.WithConfirm(confirm),  // 可选：同轮确认
+)
+
+// 同一会话下一轮新建 Agent 也不必，计划已随 Context 保留；跨会话时用 plan.json 读回
+next := ga.New(
+	ga.WithModel(model),
+	ga.WithHistory(last.Messages()),
+	p.Options()...,
+)
+_ = next</code></pre>
+      </div>
+      <ul>
+        <li>文件固定为 <code class="i">&lt;dir&gt;/plan.json</code>，写入走临时文件 + rename，读取顺序是内存 state → 文件。</li>
+        <li>全部步骤 completed 或调 <code class="i">Clear</code> 时文件删除；文件缺失或损坏按“没有计划”处理。</li>
+        <li>不传 <code class="i">WithDir</code> 就只活在 state 里，进程重启即丢；落盘失败不影响本轮。</li>
+      </ul>
+    </section>
+
+    <section id="ext-misc">
+      <h2>其余扩展<span class="anchor-badge">#ext-misc</span></h2>
+
+      <h3>offload：超长输出卸载</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>h := offload.New(
+	offload.WithThreshold(4096),
+	offload.WithHead(512),
+	offload.WithDir("./.ga/offload"),
+	offload.WithSkip("read_file"),
+)
+
+a := ga.New(ga.WithModel(model), ga.WithHooks(h))</code></pre>
+      </div>
+      <p>只处理非错误、纯文本、超过阈值的输出；正文保留开头加文件路径，模型需要全文再用文件工具读。落盘失败不影响工具本身。</p>
+
+      <h3>repetition：复读检测</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>model = repetition.New(model,
+	repetition.WithThinkingThreshold(4),
+	repetition.WithTextThreshold(6),
+	repetition.WithMinPeriod(8),
+)</code></pre>
+      </div>
+      <p>思考与正文分开计数，命中后从流里返回不可重试错误，本轮立即结束，避免烧完剩余 token。</p>
+
+      <h3>modelretry：重试</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>model = modelretry.New(model,
+	modelretry.WithMaxAttempts(4),
+	modelretry.WithBaseDelay(500*time.Millisecond),
+	modelretry.WithRetryIf(func(err error) bool {
+		return true
+	}),
+)</code></pre>
+      </div>
+      <p>默认指数退避带 20% 抖动；context 取消/超时与 <code class="i">Retryable()==false</code> 的错误不重试；只重试流建立失败，流中错误不重试。</p>
+
+      <h3>approve：人工审批</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>type cliApprover struct{}
+
+func (cliApprover) Approve(ctx context.Context, call *ga.ToolCall) (approve.Decision, error) {
+	fmt.Printf("%s %s 允许执行？(y/N) ", call.Name, call.Arguments)
+	var s string
+	fmt.Scanln(&amp;s)
+	return approve.Decision{Approved: s == "y", Reason: "用户选择不执行"}, nil
+}
+
+a.Tools.UseFor([]string{"terminal", "write_file"}, approve.Middleware(cliApprover{}))</code></pre>
+      </div>
+
+      <h3>ask：向用户提问</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>c := a.NewContext()
+res, _ := c.Run(ctx, ga.UserMessage("帮我选个数据库"))
+if qs := ask.Parse(res); len(qs) &gt; 0 {
+	if ask.Reply(c, "Postgres") {
+		_, _ = c.Run(ctx)
+	}
+}</code></pre>
+      </div>
+
+      <h3>filesystem：文件与命令</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>fs := filesystem.New(filesystem.WithDir("./workspace"))
+
+a := ga.New(
+	ga.WithModel(model),
+	fs.Options()...,
+)</code></pre>
+      </div>
+      <p>相对路径以 workspace 为基准，terminal 也在该目录执行；同一路径的并发写按路径串行。工具名可用 <code class="i">read_file</code>、<code class="i">write_file</code>、
+      <code class="i">edit_file</code>、<code class="i">terminal</code> 引用，便于配合 <code class="i">Allow</code> / <code class="i">Deny</code>。</p>
+
+      <h3>skill：按需加载技能</h3>
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>r := skill.New(
+	skill.WithDir("./skills"),
+	skill.WithToolName("skill"),
+)
+
+a := ga.New(ga.WithModel(model), r.Options()...)</code></pre>
+      </div>
+      <p>技能目录结构为 <code class="i">skills/&lt;name&gt;/SKILL.md</code>，frontmatter 的 <code class="i">description</code> 会进工具描述；正文只在模型主动加载时进入上下文。</p>
+    </section>
+
+    <section id="assemble">
+      <h2>完整装配<span class="anchor-badge">#assemble</span></h2>
+      <p>把上面这些组合成一个可用的编码助手：重试 + 复读检测 + 文件工具 + 上下文压缩 + 子智能体 + 审批。</p>
+
+      <div class="code">
+        <div class="code-head"><span class="lang">go</span><button class="copy" type="button">复制</button></div>
+<pre><code>func newAgent(session string) *ga.Agent {
+	m := modelretry.New(
+		repetition.New(openai.New(openai.Config{
+			APIKey: os.Getenv("OPENAI_API_KEY"),
+			Model:  "gpt-4.1",
+		})),
+		modelretry.WithMaxAttempts(4),
+		modelretry.WithBaseDelay(500*time.Millisecond),
+	)
+
+	fs := filesystem.New(filesystem.WithDir("./workspace"))
+
+	mem := compact.New(
+		compact.WithContextWindow(200_000),
+		compact.WithKeepRounds(2),
+		compact.WithDir(filepath.Join(".ga", session)),
+	)
+
+	explorer := ga.New(
+		ga.WithName("explorer"),
+		ga.WithDescription("只读探索者：检索并阅读代码，返回自包含的结论"),
+		ga.WithModel(m),
+		ga.WithTools(fs.Tools()...),
+	)
+
+	sub := task.New(task.WithAgent(explorer), task.WithEvents(ga.EventsSilent))
+
+	a := ga.New(
+		ga.WithName("coder"),
+		ga.WithModel(m),
+		ga.WithInstruction("你是一个严谨的编码助手，先规划再动手。"),
+		ga.WithTools(fs.Tools()...),
+		ga.WithTools(mem.Tools()...),
+		ga.WithTools(sub.Tools()...),
+		ga.WithHooks(
+			mem,
+			offload.New(offload.WithDir("./.ga/offload")),
+		),
+		ga.WithEmitter(emit),
+	)
+
+	a.Tools.UseFor([]string{"terminal"}, approve.Middleware(cliApprover{}))
+	return a
+}
+
+res, err := newAgent("demo").Run(ctx, ga.UserMessage("修掉 loop.go 里的并发问题"))</code></pre>
+      </div>
+
+      <div class="callout">
+        <b>顺序建议</b>：Model 中间件从内到外依次是 provider → repetition → modelretry（重试包在最外层，避免对复读重复重试）；
+        钩子无顺序依赖，但压缩类钩子应放在改写类之前，保证它看到的是稳定历史。
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<footer class="footer">
+  <p style="margin:0 0 6px">
+    go-agent · MIT License
+    <span style="margin:0 8px;color:#d4d8e0">|</span>
+    <a href="https://github.com/czasg/go-agent" target="_blank" rel="noopener">GitHub 仓库</a>
+    <span style="margin:0 8px;color:#d4d8e0">|</span>
+    <a href="https://pkg.go.dev/github.com/czasg/go-agent" target="_blank" rel="noopener">pkg.go.dev</a>
+    <span style="margin:0 8px;color:#d4d8e0">|</span>
+    <a href="https://github.com/czasg/go-agent/issues" target="_blank" rel="noopener">Issues</a>
+  </p>
+  <p style="margin:0">文档随代码仓库更新</p>
+</footer>
+
+<script>
+(function () {
+  const KEYWORDS = new Set("break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var".split(" "));
+  const LITERALS = new Set("nil true false iota".split(" "));
+  const BUILTIN = new Set("any bool byte comparable complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr make new len cap append copy delete panic recover print println close complex real imag min max clear".split(" "));
+  const TOKEN = /\/\/[^\n]*|`[^`]*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\b\d+(?:\.\d+)?\b|[A-Za-z_][A-Za-z0-9_]*/g;
+
+  function esc(s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function highlight(code) {
+    let out = "";
+    let last = 0;
+    let m;
+    TOKEN.lastIndex = 0;
+    while ((m = TOKEN.exec(code))) {
+      out += esc(code.slice(last, m.index));
+      const tok = m[0];
+      let cls = "";
+      if (tok.startsWith("//")) {
+        cls = "c";
+      } else if (tok[0] === "`" || tok[0] === '"' || tok[0] === "'") {
+        cls = "s";
+      } else if (/^\d/.test(tok)) {
+        cls = "n";
+      } else if (KEYWORDS.has(tok) || LITERALS.has(tok)) {
+        cls = "k";
+      } else if (BUILTIN.has(tok)) {
+        cls = "t";
+      } else {
+        const rest = code.slice(m.index + tok.length);
+        if (/^\s*\(/.test(rest)) {
+          cls = "f";
+        } else if (/^[A-Z]/.test(tok)) {
+          cls = "t";
+        }
+      }
+      out += cls ? '<span class="' + cls + '">' + esc(tok) + "</span>" : esc(tok);
+      last = m.index + tok.length;
+    }
+    out += esc(code.slice(last));
+    return out;
+  }
+
+  document.querySelectorAll("main table").forEach(function (t) {
+    const box = document.createElement("div");
+    box.className = "table-wrap";
+    t.parentNode.insertBefore(box, t);
+    box.appendChild(t);
+  });
+
+  document.querySelectorAll("pre code").forEach(function (el) {
+    const lang = el.parentElement.parentElement.querySelector(".lang");
+    if (lang && lang.textContent.trim() !== "go") return;
+    el.innerHTML = highlight(el.textContent);
+  });
+
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text);
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    return Promise.resolve();
+  }
+
+  document.querySelectorAll(".code").forEach(function (box) {
+    const btn = box.querySelector(".copy");
+    if (!btn) return;
+    btn.addEventListener("click", function () {
+      const code = box.querySelector("pre").textContent;
+      copyText(code).then(function () {
+        const old = btn.textContent;
+        btn.textContent = "已复制";
+        setTimeout(function () { btn.textContent = old; }, 1400);
+      });
+    });
+  });
+
+  const installBtn = document.getElementById("copy-install");
+  if (installBtn) {
+    installBtn.addEventListener("click", function () {
+      copyText("go get github.com/czasg/go-agent").then(function () {
+        const old = installBtn.textContent;
+        installBtn.textContent = "已复制";
+        setTimeout(function () { installBtn.textContent = old; }, 1400);
+      });
+    });
+  }
+
+  const heads = Array.from(document.querySelectorAll("main section[id]"));
+  const links = Array.from(document.querySelectorAll(".toc a"));
+  const tocBox = document.querySelector(".toc");
+  const progress = document.getElementById("progress");
+  let lastActive = null;
+
+  function refresh() {
+    const y = window.scrollY;
+    const h = document.documentElement.scrollHeight - window.innerHeight;
+    progress.style.width = (h > 0 ? Math.min(100, (y / h) * 100) : 0) + "%";
+
+    let current = null;
+    for (const sec of heads) {
+      if (sec.getBoundingClientRect().top <= 120) current = sec.id;
+    }
+    if (current === lastActive) return;
+    lastActive = current;
+    links.forEach(function (a) {
+      const on = a.getAttribute("href") === "#" + current;
+      a.classList.toggle("active", on);
+      if (on && tocBox && tocBox.scrollHeight > tocBox.clientHeight + 4) {
+        const top = a.offsetTop - tocBox.clientHeight / 2 + a.offsetHeight / 2;
+        tocBox.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+      }
+    });
+  }
+
+  window.addEventListener("scroll", refresh, { passive: true });
+  window.addEventListener("resize", refresh);
+  window.addEventListener("hashchange", refresh);
+
+  if ("IntersectionObserver" in window) {
+    const io = new IntersectionObserver(function () { refresh(); }, {
+      rootMargin: "-120px 0px -40% 0px",
+      threshold: [0, 0.5, 1]
+    });
+    heads.forEach(function (sec) { io.observe(sec); });
+  }
+
+  refresh();
+})();
+</script>
+</body>
+</html>
